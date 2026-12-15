@@ -40,20 +40,17 @@ concurrency:
 
 jobs:
   repair:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip` here on purpose. Paired with the --no-cache-dir install
-      # below, setup-python's POST step finds no /home/runner/.cache/pip and
-      # fails the whole job in cleanup — a red run on top of a successful
-      # repair, which is the worst kind of red for a job that writes data.
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
       - env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

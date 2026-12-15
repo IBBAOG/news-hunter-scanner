@@ -54,18 +54,17 @@ on:
 
 jobs:
   diagnose:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip`: with --no-cache-dir the post step fails the job on a
-      # missing ~/.cache/pip (same fix as measure_source.yml, 2026-09-14).
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
       # Inputs travel through the environment, never inlined into the command
       # (a raw URL's `&` would background the rest of the line -- see

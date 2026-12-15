@@ -1,7 +1,7 @@
 name: Diagnose snippet
 
 # Manual-only companion to diagnose_feed.yml. That one answers "does this FEED
-# answer 200 from a datacenter IP?"; this one takes one or more ARTICLE URLs and
+# answer 200 from the scanner's IP?"; this one takes one or more ARTICLE URLs and
 # answers why they land in the feed with no body — separating a blocked fetch
 # from an extractor that stopped matching. Those two have completely different
 # fixes (Google News route / cookie vs. a selector in _clipinator_shim), and the
@@ -19,17 +19,17 @@ on:
 
 jobs:
   diagnose:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-          cache: pip
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
       # URLS travels through the environment, never inlined into the command —
       # a raw URL pasted into the shell turns its first `&` into a background

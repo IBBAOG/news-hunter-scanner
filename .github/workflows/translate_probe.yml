@@ -6,9 +6,10 @@ name: Translate probe
 # ubuntu-latest datacenter IP. It is fast and correct from a residential IP, but
 # the shared Azure/GHA IP pool can be throttled (HTTP 429/403) where a home
 # connection is not. This runs scripts/translate_probe.py on the SAME runner
-# image the scanner uses to answer GO / NO-GO before any translation code is
-# committed. Harmless ops workflow, like diagnose_feed.yml — no schedule, no
-# secrets, costs nothing at rest. Exit 0 = GO, exit 1 = NO-GO.
+# the scanner uses (self-hosted on the Oracle A1 since 2026-12, with the
+# scanner's venv, so deep-translator is the pinned 1.9.1) to answer GO / NO-GO.
+# Harmless ops workflow, like diagnose_feed.yml — no schedule, no secrets.
+# Exit 0 = GO, exit 1 = NO-GO.
 
 on:
   workflow_dispatch:
@@ -20,21 +21,19 @@ on:
 
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip` here on purpose: the gate installs a single package with
-      # --no-cache-dir and no requirements file, so ~/.cache/pip stays empty and
-      # the setup-python post-cache step would fail the run — masking the real
-      # signal. Without it, a green run == GO and a red run == NO-GO (exit 1).
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      # Only deep-translator is needed for the gate — deliberately NOT the full
-      # requirements.txt, to test the translation dependency in isolation.
-      - run: pip install --no-cache-dir deep-translator
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
-      - run: python -m scripts.translate_probe --per-call-timeout "${{ inputs.per_call_timeout }}"
+      # The input travels through the environment (see diagnose_feed.yml).
+      - env:
+          PER_CALL_TIMEOUT: ${{ inputs.per_call_timeout }}
+        run: python -m scripts.translate_probe --per-call-timeout "$PER_CALL_TIMEOUT"

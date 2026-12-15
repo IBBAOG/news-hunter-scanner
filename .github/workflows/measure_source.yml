@@ -51,25 +51,17 @@ on:
 
 jobs:
   measure:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip` here on purpose (dropped 2026-09-14, same fix as
-      # 4b3d8ba on backfill_snippets.yml). Paired with the --no-cache-dir
-      # install below, setup-python's POST step finds no
-      # /home/runner/.cache/pip and fails the whole job in cleanup
-      # ("Cache folder path is retrieved for pip but doesn't exist on disk").
-      # Every measure_source run up to and including 2026-09-14 therefore ended
-      # `conclusion: failure` on top of a perfectly good measurement table — a
-      # red that trains the reader to ignore reds on the one workflow whose
-      # output decides whether a source gets registered.
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
       # URLS goes through the environment, NOT through `${{ }}` inside the
       # command. Interpolating it inline pastes the raw URL into the script, so
@@ -88,14 +80,21 @@ jobs:
       - run: |
           gnews=()
           for d in $GNEWS_EN; do gnews+=(--gnews-en "$d"); done
+          # HOURS / FEED_TIMEOUT / PERSISTED take the same environment route:
+          # on a self-hosted runner an inlined input is shell code on the host.
+          extra=()
+          if [ -n "$FEED_TIMEOUT" ]; then extra+=(--feed-timeout "$FEED_TIMEOUT"); fi
+          if [ -n "$PERSISTED" ]; then extra+=(--persisted "$PERSISTED"); fi
           python -m scripts.measure_source $URLS "${gnews[@]}" \
-            --hours "${{ inputs.hours }}" \
+            --hours "$HOURS" \
             ${{ inputs.standard_sitemap && '--standard-sitemap' || '' }} \
             ${{ inputs.lede && '--lede' || '' }} \
-            ${{ inputs.feed_timeout && format('--feed-timeout {0}', inputs.feed_timeout) || '' }} \
-            ${{ inputs.persisted && format('--persisted {0}', inputs.persisted) || '' }}
+            "${extra[@]}"
         env:
           URLS: ${{ inputs.urls }}
           GNEWS_EN: ${{ inputs.gnews_en }}
+          HOURS: ${{ inputs.hours }}
+          FEED_TIMEOUT: ${{ inputs.feed_timeout }}
+          PERSISTED: ${{ inputs.persisted }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}

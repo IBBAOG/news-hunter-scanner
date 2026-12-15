@@ -1,0 +1,61 @@
+name: Scanner venv
+description: >-
+  Self-hosted setup shared by every workflow of this repo (runner
+  sectordata-arm64-scanner on the Oracle A1, label `scanner`). Puts the
+  scanner's OWN venv on PATH and sets TZ=UTC and the Brasil Energia session
+  cache path for the job's later steps.
+
+# Why a venv of its own: the host's shared SectorData venv (/opt/sectordata/venv)
+# pins other versions of the same packages (curl_cffi, lxml, supabase,
+# python-dateutil) and lacks feedparser / googlenewsdecoder / selectolax /
+# deep-translator; requirements.txt here pins exact versions on purpose (see its
+# header). Built with the host's python3.12 (the version setup-python gave the
+# GitHub-hosted runs), WHEELS ONLY (aarch64 wheels exist for every pin: the
+# same requirements.txt was installed wheel-only on the A1 on 2026-12-15), and
+# rebuilt only when requirements.txt changes: no per-run pip install. A build
+# that dies half-way leaves no stamp, so the next job rebuilds from scratch.
+#
+# TZ=UTC: the GitHub-hosted runners this repo used until 2026-12 run in UTC; the
+# A1 host runs in America/Sao_Paulo. The scanner converts naive datetimes
+# explicitly, but nothing should depend on that.
+
+inputs:
+  venv:
+    description: Venv directory on the runner host
+    required: false
+    default: /opt/sectordata/scanner-venv
+
+runs:
+  using: composite
+  steps:
+    - name: Scanner venv (built only when requirements.txt changes)
+      shell: bash
+      env:
+        VENV: ${{ inputs.venv }}
+      run: |
+        set -euo pipefail
+        want="$(sha256sum requirements.txt | cut -d' ' -f1)"
+        stamp="$VENV/.requirements.sha256"
+        check='import requests, bs4, lxml, curl_cffi, feedparser, dateutil, googlenewsdecoder, selectolax, socks, supabase, dotenv, deep_translator, yaml'
+        # One builder at a time, should a second scanner instance share the host.
+        exec 9>"$VENV.lock"
+        flock 9
+        if [ "$(cat "$stamp" 2>/dev/null || true)" = "$want" ] && "$VENV/bin/python" -c "$check" 2>/dev/null; then
+          echo "scanner venv OK: $VENV (requirements.txt ${want:0:12})"
+        else
+          echo "::notice::building $VENV (requirements.txt ${want:0:12})"
+          rm -rf "$VENV"
+          /usr/bin/python3.12 -m venv "$VENV"
+          "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir \
+            --only-binary :all: -r requirements.txt
+          "$VENV/bin/python" -c "$check"
+          printf '%s\n' "$want" > "$stamp"
+        fi
+        "$VENV/bin/python" -V
+        echo "$VENV/bin" >> "$GITHUB_PATH"
+        echo "TZ=UTC" >> "$GITHUB_ENV"
+        # Brasil Energia session cache OUTSIDE the checkout (actions/checkout
+        # cleans the workspace): every job that logs in reuses one be-auth
+        # session (6 h max) instead of logging in per run. The same path the
+        # SectorData BE job used on this host.
+        echo "BRASIL_ENERGIA_SESSION_CACHE=$HOME/.cache/news-hunter-scanner/be_session.json" >> "$GITHUB_ENV"

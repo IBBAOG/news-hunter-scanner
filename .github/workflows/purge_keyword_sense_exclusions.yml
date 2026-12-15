@@ -51,7 +51,7 @@ concurrency:
 
 jobs:
   purge:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     # Refetch is bounded by --refetch-deadline-minutes 60 (no fetch starts after
     # it; one slow fetch can still take ~60 s through the impersonation retries)
     # and by --refetch-cap 300 (300 x ~18 s = 90 min). 100 min covers the plan,
@@ -59,14 +59,13 @@ jobs:
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip`: see scan.yml (the --no-cache-dir install leaves the
-      # cache folder empty and the setup-python post step would fail the job).
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
       - name: Plan (no database writes)
         env:

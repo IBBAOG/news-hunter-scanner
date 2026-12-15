@@ -11,22 +11,17 @@ concurrency:
 
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip` on purpose (same class the translate probe hit): the
-      # install below runs with --no-cache-dir, so ~/.cache/pip stays empty and
-      # the setup-python post-cache step fails the JOB with "Cache folder path
-      # ... doesn't exist" even though the scan step exits 0 and writes rows.
-      # Dropping the cache leaves a green scan reading green; the install is
-      # unchanged (it never populated the cache anyway).
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
       - run: python news_hunter_service.py --once
         env:
@@ -34,9 +29,10 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           BRASIL_ENERGIA_USER: ${{ secrets.BRASIL_ENERGIA_USER }}
           BRASIL_ENERGIA_PASS: ${{ secrets.BRASIL_ENERGIA_PASS }}
-          # Cloudflare 403s GitHub-hosted IPs on brasilenergia.com.br: /login
-          # since 2026-08-24, every page this scan requests since 2026-11-03
-          # (last BE row 2026-11-03 16:25 UTC). Brasil Energia is scanned
-          # from the SectorData self-hosted runner instead
-          # (news_hunter_brasil_energia_scan.yml, SCAN_ONLY_SOURCES).
+          # Brasil Energia has its own allowlist run, scan_brasil_energia.yml
+          # (SCAN_ONLY_SOURCES): only an allowlist run is judged per source by
+          # the zero-yield guard, so a blocked BE listing (Cloudflare 403'd
+          # GitHub-hosted IPs from 2026-08-24; last BE row of the cloud scan
+          # 2026-11-03 16:25 UTC) turns THAT job red instead of hiding inside a
+          # green full scan.
           SCAN_SKIP_SOURCES: brasil_energia

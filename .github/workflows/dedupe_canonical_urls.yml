@@ -23,18 +23,17 @@ concurrency:
 
 jobs:
   dedupe:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip`: see scan.yml (the --no-cache-dir install leaves the
-      # cache folder empty and the setup-python post step would fail the job).
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
 
       - env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

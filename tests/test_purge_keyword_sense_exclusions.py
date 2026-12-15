@@ -526,13 +526,14 @@ def test_workflow_uploads_the_plan_before_the_apply_step():
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         ".github", "workflows", "purge_keyword_sense_exclusions.yml")
     wf = _load_yaml(yaml, path)
-    assert "github.run_attempt" in wf["jobs"]["purge"]["steps"][4]["with"]["name"]
     assert wf["permissions"] == {"contents": "read"}
     job = wf["jobs"]["purge"]
     steps = job["steps"]
     runs = [s.get("run", "") for s in steps]
     plan_i = next(i for i, r in enumerate(runs) if "--plan-out" in r)
     upload_i = next(i for i, s in enumerate(steps) if "upload-artifact" in s.get("uses", ""))
+    # Found by what it does, not by position (the self-hosted setup step changed the count).
+    assert "github.run_attempt" in steps[upload_i]["with"]["name"]
     apply_i = next(i for i, r in enumerate(runs) if "--apply-plan" in r)
     assert plan_i < upload_i < apply_i
     assert all(not re.search(r"--apply\b(?!-plan)", r) for r in runs)

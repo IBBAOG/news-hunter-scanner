@@ -1,0 +1,66 @@
+name: News Hunter - Brasil Energia scan
+
+# Brasil Energia rows of public.news_articles (the /news-hunter feed), scanned
+# by an allowlist run of this repo's scanner on its self-hosted runner (Oracle
+# A1, label `scanner`).
+#
+# WHY A SEPARATE JOB: Cloudflare 403'd GitHub-hosted IPs on brasilenergia.com.br
+# (/login since 2026-08-24, every page the cloud scan requested since
+# 2026-11-03) while scan.yml stayed green. Only an allowlist run
+# (SCAN_ONLY_SOURCES) is judged per source by the zero-yield guard, so a
+# blocked listing or a failed login turns THIS job red; scan.yml keeps
+# SCAN_SKIP_SOURCES=brasil_energia. The subscriber login passes from the A1's
+# Oracle IP (pilot 2026-12-15).
+#
+# HISTORY: until 2026-12 this ran in IBBAOG/SectorData
+# (news_hunter_brasil_energia_scan.yml), checking out a pinned commit of this
+# repo with SectorData's token, which cannot read this repo once it is private.
+# It now runs this repo's own `main`: the repo is private and only its owner
+# pushes, so there is no SCANNER_SHA to bump after a scanner change.
+#
+# Red = exit != 0: 3 is the zero-yield guard (selected_sources: the BE listing
+# returned nothing, e.g. Cloudflare / failed login; selected_pages: the article
+# pages all failed), 1 a crash or a save that wrote nothing, 2 missing env / a
+# misconfigured source filter / BE credentials missing.
+#
+# The be-auth session is cached outside the checkout
+# (BRASIL_ENERGIA_SESSION_CACHE, set by .github/actions/scanner-venv), so a
+# 30-min run reuses it (6 h max) instead of logging in every time.
+
+on:
+  schedule:
+    # Every 30 min, the SectorData job's slots. Native cron drops slots: a
+    # punctual dispatcher (the A1 scheduler or cron-job.org) can POST
+    # workflow_dispatch; never add a `required: true` input.
+    - cron: '27,57 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: news-hunter-brasil-energia-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: [self-hosted, linux, scanner]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The scanner's own venv on the A1 (python3.12, rebuilt only when
+      # requirements.txt changes), TZ=UTC and the BE session cache path:
+      # .github/actions/scanner-venv.
+      - uses: ./.github/actions/scanner-venv
+
+      - name: Scan Brasil Energia
+        env:
+          SUPABASE_URL:         ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          BRASIL_ENERGIA_USER:  ${{ secrets.BRASIL_ENERGIA_USER }}
+          BRASIL_ENERGIA_PASS:  ${{ secrets.BRASIL_ENERGIA_PASS }}
+          SCAN_ONLY_SOURCES:    brasil_energia
+        run: python news_hunter_service.py --once
