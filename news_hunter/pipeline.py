@@ -1731,6 +1731,7 @@ def run_search(
                 pending_resolve.keys(), timeout=RESOLVE_EXTRA
             )
             n_completed = 0        # decode attempts that came back (answer, error or timeout)
+            cannot_decode: list[tuple[RawItem, list[str]]] = []
             for fut in done_resolve:
                 it, matched = pending_resolve[fut]
                 try:
@@ -1749,10 +1750,7 @@ def run_search(
                     resolved_url, resolved_domain = it.url, it.source_domain
                 n_completed += 1
                 if resolved_url.startswith("https://news.google.com/"):
-                    # Google's answer: it cannot be decoded. A failure, off the
-                    # carry-over, and not re-sent while it stays in the feed.
-                    gstate.drop_pending(wrapper_key(it.url))
-                    gstate.mark_undecodable(it.url, time.time())
+                    cannot_decode.append((it, matched))   # a failure; marked or kept below
                     continue
                 n_decoded += 1
                 gstate.remember(it.url, resolved_url, resolved_domain, time.time())
@@ -1762,6 +1760,22 @@ def run_search(
                 # The deadline is not the wrapper's fault: carried over, first next scan.
                 it, matched = pending_resolve[fut]
                 _defer(it, matched)
+            # "Cannot decode" takes a link off the carry-over and out of the
+            # next scans (UNDECODABLE_TTL_S) only while the decoder demonstrably
+            # works: a decode in this scan or in the 30-min window. With none,
+            # the answer may be the decoder's fault (a changed protocol, a 200
+            # captcha page): the link stays queued and is sent again, its
+            # failures add up to a red scan, and a fixed decoder gets it back
+            # on the next scan instead of UNDECODABLE_TTL_S later.
+            decoder_works = n_decoded > 0 or gstate.rolling(time.time())[0] > 0
+            n_gnews_cannot_decode_kept = 0
+            for it, matched in cannot_decode:
+                if decoder_works:
+                    gstate.drop_pending(wrapper_key(it.url))
+                    gstate.mark_undecodable(it.url, time.time())
+                else:
+                    n_gnews_cannot_decode_kept += 1
+                    _defer(it, matched)
 
             # decoded / COMPLETED attempts: carried-over wrappers (deadline,
             # budget, breaker) are not failures; a block is gnews_blocked (exit
@@ -1814,11 +1828,14 @@ def run_search(
                 "pending_in": n_pending_in, "pending_expired": n_pending_expired,
                 "throttled": DECODER_BREAKER.throttled, "transport": DECODER_BREAKER.transport,
                 "undecodable": n_gnews_undecodable, "budget": _decode_budget, "next_budget": _next_budget,
+                "cannot_decode": len(cannot_decode), "cannot_decode_kept": n_gnews_cannot_decode_kept,
             }
             log.info(
                 "gnews guard: cache_hit=%d undecodable=%d budget=%d submitted=%d completed=%d decoded=%d "
-                "deferred=%d (throttled=%d transport=%d) pending_in=%d pending_expired=%d next_budget=%d | state %s",
+                "cannot_decode=%d (kept=%d: no decode in 30 min) deferred=%d (throttled=%d transport=%d) "
+                "pending_in=%d pending_expired=%d next_budget=%d | state %s",
                 n_gnews_cache, n_gnews_undecodable, _decode_budget, n_gnews_submitted, n_completed, n_decoded,
+                len(cannot_decode), n_gnews_cannot_decode_kept,
                 n_gnews_deferred, DECODER_BREAKER.throttled, DECODER_BREAKER.transport, n_pending_in,
                 n_pending_expired, _next_budget,
                 ", ".join(f"{k}={v}" for k, v in _saved.items()),
