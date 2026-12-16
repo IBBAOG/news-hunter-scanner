@@ -33,10 +33,13 @@ on:
         type: boolean
         required: false
         default: false
-  schedule:
+  # schedule: REMOVED 2026-12-16. GitHub fired this slot 15-20 h late every day; the
+  # SectorData VM scheduler on the Oracle A1 now dispatches it on time (row
+  # news_hunter_scanner_backfill_snippets of IBBAOG/SectorData
+  # scripts/infra/scheduler/schedule.toml, default inputs). The former native cron:
     # 03:20 UTC — off the scanner's busiest window, and after the day's news has
     # settled so a run repairs a whole day at once.
-    - cron: '20 3 * * *'
+    #   cron: '20 3 * * *'
 
 permissions:
   contents: read
