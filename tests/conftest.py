@@ -119,3 +119,15 @@ def _isolate_translate_backends(monkeypatch):
     monkeypatch.setattr(_translate, "_mymemory_call", lambda payload, code: None)
     yield
     _translate.reset_breakers()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_gnews_guard(tmp_path, monkeypatch):
+    """The Google News guard's state file lives in the user's cache dir, and its
+    breaker is process-global: every test gets its own dir and a closed breaker."""
+    from news_hunter import gnews_guard
+
+    monkeypatch.setenv("NEWS_HUNTER_STATE_DIR", str(tmp_path / "gnews-state"))
+    gnews_guard.DECODER_BREAKER.reset()
+    yield
+    gnews_guard.DECODER_BREAKER.reset()

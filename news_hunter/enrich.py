@@ -35,6 +35,7 @@ from dateutil import parser as date_parser
 from .date_credibility import PageEvidence, parse_date_value, record_page
 from .fetcher import RSS_THIN_SUMMARY_CHARS, RawItem
 from .filter import strip_wp_footer
+from .gnews_guard import DECODER_BREAKER, GNewsDeferred, classify_failure
 
 log = logging.getLogger(__name__)
 
@@ -233,14 +234,20 @@ def _resolve_google_news_url(url: str) -> tuple[str, str]:
     """
     if gnewsdecoder is None or not url.startswith("https://news.google.com/"):
         return url, urlparse(url).netloc.lower()
+    # Held (a block is being waited out) or tripped by this scan's 429s: never
+    # call Google; the pipeline carries the wrapper over (gnews_guard.py).
+    if not DECODER_BREAKER.allow():
+        raise GNewsDeferred(DECODER_BREAKER.reason or "decoder held")
     try:
         fut = _gnews_ex.submit(gnewsdecoder, url, interval=0)
         res = fut.result(timeout=_GNEWS_TIMEOUT)
     except FutureTimeoutError:
         log.debug("gnewsdecoder timeout em %s", url)
+        DECODER_BREAKER.record("failed")
         return url, urlparse(url).netloc.lower()
     except Exception as e:  # noqa: BLE001
         log.debug("gnewsdecoder falhou em %s: %s", url, e)
+        DECODER_BREAKER.record("failed")
         return url, urlparse(url).netloc.lower()
     # googlenewsdecoder <=0.1.7 reports `status`; 0.2.x renamed it `success`.
     # Accept both so a version bump can never zero the resolve stage again.
@@ -249,8 +256,14 @@ def _resolve_google_news_url(url: str) -> tuple[str, str]:
         and (res.get("status") or res.get("success"))
         and res.get("decoded_url")
     ):
+        DECODER_BREAKER.record("ok")
         real = res["decoded_url"]
         return real, urlparse(real).netloc.lower()
+    outcome = classify_failure(res)
+    DECODER_BREAKER.record(outcome, str(res.get("message", "")) if isinstance(res, dict) else "")
+    if outcome != "failed":
+        # Google said "too many requests" / "sorry": not this wrapper's fault.
+        raise GNewsDeferred(outcome)
     return url, urlparse(url).netloc.lower()
 
 
@@ -365,7 +378,10 @@ def enrich_item(item: RawItem, *, resolve_google_news: bool = False, need_snippe
     extracted_title = ""
 
     if resolve_google_news and item.url.startswith("https://news.google.com/"):
-        resolved_url, resolved_domain = _resolve_google_news_url(item.url)
+        try:
+            resolved_url, resolved_domain = _resolve_google_news_url(item.url)
+        except GNewsDeferred:
+            resolved_url, resolved_domain = item.url, item.source_domain
     else:
         resolved_url, resolved_domain = item.url, item.source_domain
 

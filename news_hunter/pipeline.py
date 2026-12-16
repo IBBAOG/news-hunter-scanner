@@ -25,7 +25,9 @@ from .date_credibility import (
     site_was_read,
     split_source_suffix,
 )
+from . import gnews_guard
 from .enrich import _resolve_google_news_url, enrich_item, fetch_page_evidence, source_name_for
+from .gnews_guard import DECODER_BREAKER, GNewsDeferred, wrapper_key
 from .fetcher import RawItem, iter_collect
 
 from .filter import matches_keywords, strip_related, within_window
@@ -1453,6 +1455,10 @@ def run_search(
     # collect, GNews resolve, stage 4 — and each drop removes the item from the
     # flow, so the counts are drop EVENTS, never double counted.
     n_excluded: dict[str, int] = {}
+    # Set when the Google News decoder is held or tripped this scan (gnews_guard.py);
+    # the service turns it into GNEWS_BLOCKED_EXIT.
+    gnews_blocked: dict | None = None
+    gnews_counts: dict[str, int] = {}
 
     try:
         t0 = time.time()
@@ -1495,6 +1501,120 @@ def run_search(
         # gnewsdecoder vs. fetch_html), entao tem contadores diferentes.
         _resolve_count: dict[str, int] = {}
         _RESOLVE_CAP = 20
+
+        # --- Google News decoder guard (gnews_guard.py) ----------------------
+        # Resolved-link cache (decode each wrapper once), carry-over of the
+        # wrappers this scan cannot decode, and the hold after a block. An
+        # allowlist run reads it (cache + hold) but never writes it.
+        _gnews_now = time.time()
+        gstate = gnews_guard.load(readonly=allowlist_run)
+        _held = gstate.held_reason(_gnews_now)
+        DECODER_BREAKER.reset(held_reason=_held)
+        if _held:
+            log.error("GNEWS-BLOCKED: Google News decoder %s; wrappers are carried over", _held)
+        n_gnews_cache = 0
+        n_gnews_submitted = 0
+        n_gnews_deferred = 0
+        n_pending_in = 0
+        n_pending_window = 0
+
+        def _item_fields(it: RawItem, matched: list[str]) -> dict:
+            return {
+                "url": it.url, "title": it.title, "summary": it.summary,
+                "published_at": it.published_at.isoformat() if it.published_at else None,
+                "source_domain": it.source_domain, "feed_domain": it.feed_domain,
+                "source_lang": it.source_lang, "matched": list(matched),
+            }
+
+        def _defer(it: RawItem, matched: list[str]) -> None:
+            nonlocal n_gnews_deferred
+            n_gnews_deferred += 1
+            if not allowlist_run:
+                gstate.defer(_item_fields(it, matched), time.time())
+
+        def _to_enrich(it: RawItem, matched: list[str], resolved_url: str, resolved_domain: str) -> None:
+            """A resolved wrapper (decoded now or from the cache) -> exclusion, cap, enrich."""
+            nonlocal n_resolved_ok
+            # The GNews route is where every non-article shape came from:
+            # the wrapper hides the real url until here, so this is the
+            # first point the rule can see it — and it is before the enrich.
+            _ex = excluded_url_reason(resolved_url)
+            if _ex:
+                n_excluded[_ex] = n_excluded.get(_ex, 0) + 1
+                return
+            _cnt = _enrich_count.get(resolved_domain, 0)
+            if _cnt >= _ENRICH_CAP:
+                return
+            _enrich_count[resolved_domain] = _cnt + 1
+            n_resolved_ok += 1
+            resolved_it = RawItem(
+                url=resolved_url,
+                title=it.title,
+                summary=it.summary,
+                published_at=it.published_at,
+                source_domain=resolved_domain,
+                feed_domain=it.feed_domain,
+                # Carry the language tag across the GNews resolve step, or
+                # every foreign item (which ALWAYS arrives via the GNews
+                # `site:` route) would lose it here and never translate.
+                source_lang=it.source_lang,
+            )
+            fut2 = enrich_ex.submit(
+                enrich_item, resolved_it,
+                resolve_google_news=False,
+                need_snippet=not fast_mode,
+            )
+            pending[fut2] = (resolved_it, matched)
+
+        def _route_gnews(it: RawItem, matched: list[str]) -> None:
+            """Cache hit -> enrich now; held / tripped / budget spent -> carry over; else decode."""
+            nonlocal n_gnews_cache, n_gnews_submitted
+            hit = gstate.lookup(it.url)
+            if hit is not None:
+                n_gnews_cache += 1
+                gstate.drop_pending(wrapper_key(it.url))
+                _to_enrich(it, matched, hit[0], hit[1])
+                return
+            # Fase 2a: resolucao separada (max 6 paralelas → sem rate-limit).
+            # Cap PROPRIO — ver _resolve_count acima.
+            _cnt = _resolve_count.get(it.source_domain, 0)
+            if _cnt >= _RESOLVE_CAP:
+                return
+            _resolve_count[it.source_domain] = _cnt + 1
+            if not DECODER_BREAKER.allow() or n_gnews_submitted >= gnews_guard.DECODES_PER_SCAN:
+                _defer(it, matched)
+                return
+            n_gnews_submitted += 1
+            fut = resolve_ex.submit(_resolve_google_news_url, it.url)
+            pending_resolve[fut] = (it, matched)
+
+        # Carried-over wrappers go FIRST: they have already waited a scan.
+        if include_google_news and not allowlist_run:
+            for _pkey, _entry in gstate.pending_oldest_first():
+                try:
+                    _pub = _entry.get("published_at")
+                    _pit = RawItem(
+                        url=_entry["url"], title=_entry.get("title") or "",
+                        summary=_entry.get("summary") or "",
+                        published_at=datetime.fromisoformat(_pub) if _pub else None,
+                        source_domain=_entry.get("source_domain") or "",
+                        feed_domain=_entry.get("feed_domain") or "news.google.com",
+                        source_lang=_entry.get("source_lang"),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    gstate.drop_pending(_pkey)
+                    continue
+                if _pit.published_at is not None and not within_window(_pit.published_at, hours):
+                    gstate.drop_pending(_pkey)      # its story left the window
+                    n_pending_window += 1
+                    continue
+                _pk = normalize_url(_pit.url)
+                if _pk in seen_urls:
+                    continue
+                seen_urls.add(_pk)
+                n_pending_in += 1
+                _route_gnews(_pit, list(_entry.get("matched") or []))
+
         try:
             for dom, items, err in iter_collect(
                 keywords, hours, include_google_news=include_google_news,
@@ -1581,14 +1701,7 @@ def run_search(
                         sn, pub, domres, cached_title = hit
                         enriched.append((it, matched, sn, pub or it.published_at, key, domres, cached_title))
                     elif it.url.startswith("https://news.google.com/"):
-                        # Fase 2a: resolucao separada (max 6 paralelas → sem rate-limit).
-                        # Cap PROPRIO — ver _resolve_count acima.
-                        _cnt = _resolve_count.get(it.source_domain, 0)
-                        if _cnt >= _RESOLVE_CAP:
-                            continue
-                        _resolve_count[it.source_domain] = _cnt + 1
-                        fut = resolve_ex.submit(_resolve_google_news_url, it.url)
-                        pending_resolve[fut] = (it, matched)
+                        _route_gnews(it, matched)
                     else:
                         # Fase 2b: enrich direto (URL real, sem gnewsdecoder)
                         _cap = _ENRICH_CAP_HOMEPAGE if it.published_at is None else _ENRICH_CAP
@@ -1607,52 +1720,64 @@ def run_search(
             done_resolve, nd_resolve = wait(
                 pending_resolve.keys(), timeout=RESOLVE_EXTRA
             )
+            n_guard_deferred = 0   # submitted, then deferred by the breaker (held / 429 / sorry)
             for fut in done_resolve:
                 it, matched = pending_resolve[fut]
                 try:
                     resolved_url, resolved_domain = fut.result()
+                except GNewsDeferred:
+                    n_guard_deferred += 1
+                    _defer(it, matched)
+                    continue
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"resolve {it.url}: {e!s}")
                     resolved_url, resolved_domain = it.url, it.source_domain
                 if resolved_url.startswith("https://news.google.com/"):
-                    continue  # nao resolvido — descarta
+                    continue  # nao resolvido — descarta (re-collected next scan if still in the feed)
                 n_decoded += 1
-                # The GNews route is where every non-article shape came from:
-                # the wrapper hides the real url until here, so this is the
-                # first point the rule can see it — and it is before the enrich.
-                _ex = excluded_url_reason(resolved_url)
-                if _ex:
-                    n_excluded[_ex] = n_excluded.get(_ex, 0) + 1
-                    continue
-                _cnt = _enrich_count.get(resolved_domain, 0)
-                if _cnt >= _ENRICH_CAP:
-                    continue
-                _enrich_count[resolved_domain] = _cnt + 1
-                n_resolved_ok += 1
-                resolved_it = RawItem(
-                    url=resolved_url,
-                    title=it.title,
-                    summary=it.summary,
-                    published_at=it.published_at,
-                    source_domain=resolved_domain,
-                    feed_domain=it.feed_domain,
-                    # Carry the language tag across the GNews resolve step, or
-                    # every foreign item (which ALWAYS arrives via the GNews
-                    # `site:` route) would lose it here and never translate.
-                    source_lang=it.source_lang,
-                )
-                fut2 = enrich_ex.submit(
-                    enrich_item, resolved_it,
-                    resolve_google_news=False,
-                    need_snippet=not fast_mode,
-                )
-                pending[fut2] = (resolved_it, matched)
+                if not allowlist_run:
+                    gstate.remember(it.url, resolved_url, resolved_domain, time.time())
+                _to_enrich(it, matched, resolved_url, resolved_domain)
             for fut in nd_resolve:
                 fut.cancel()
+                # The deadline is not the wrapper's fault: carried over, first next scan.
+                it, matched = pending_resolve[fut]
+                _defer(it, matched)
 
+            # Wrappers the breaker deferred were never judged by Google as
+            # undecodable: a block is reported by gnews_blocked (exit 4), not
+            # as a zero yield.
             stage_stats["gnews_resolve"] = {
-                "ok": n_decoded, "total": len(pending_resolve),
+                "ok": n_decoded, "total": len(pending_resolve) - n_guard_deferred,
             }
+
+            _gnews_end = time.time()
+            if DECODER_BREAKER.tripped:
+                _blk = gstate.trip(DECODER_BREAKER.reason or "throttled", _gnews_end)
+                gnews_blocked = {"state": "tripped", "reason": _blk["reason"], "until": _blk["until"],
+                                 "strikes": _blk["strikes"], "minutes": _blk["minutes"]}
+                log.error(
+                    "GNEWS-BLOCKED: decoder breaker tripped (%s); decoder held %d min (strike %d)",
+                    _blk["reason"], _blk["minutes"], _blk["strikes"],
+                )
+            elif _held:
+                gnews_blocked = {"state": "held", "reason": _held, "until": gstate.blocked_until()}
+            elif DECODER_BREAKER.ok > 0:
+                gstate.clear_block()
+            _saved = gnews_guard.save(gstate, _gnews_end) if not allowlist_run else {"saved": False}
+            gnews_counts = {
+                "cache_hit": n_gnews_cache, "submitted": n_gnews_submitted,
+                "deferred": n_gnews_deferred, "pending_in": n_pending_in,
+                "pending_left_window": n_pending_window,
+                "throttled": DECODER_BREAKER.throttled,
+            }
+            log.info(
+                "gnews guard: cache_hit=%d submitted=%d decoded=%d deferred=%d (429=%d) "
+                "pending_in=%d pending_left_window=%d | state %s",
+                n_gnews_cache, n_gnews_submitted, n_decoded, n_gnews_deferred,
+                DECODER_BREAKER.throttled, n_pending_in, n_pending_window,
+                ", ".join(f"{k}={v}" for k, v in _saved.items()),
+            )
             log.info(
                 "Candidatos: %d (brutos %d) | cache_hit=%d resolve=%d(ok=%d) decoded=%d "
                 "resolve_cancelled=%d enrich=%d",
@@ -2014,6 +2139,8 @@ def run_search(
         "date_restamp_domains": date_stats.flagged(),
         "own_name_dropped": sum(own_name_drops.values()),
         "stage_stats": stage_stats,
+        "gnews_blocked": gnews_blocked,
+        "gnews_guard": gnews_counts,
     }
 
 
