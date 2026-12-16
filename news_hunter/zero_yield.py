@@ -13,8 +13,15 @@ single dead feeds are already named by the fetcher's "feeds returning 0 items"
 line and are not this module's business.
 
 Checks (each needs a minimum sample, so a quiet night cannot trip them):
-* gnews_resolve -- decoded wrappers / wrappers submitted to the decoder.
-  Healthy is ~95%; 0% means the decoder is broken or blocked.
+* gnews_resolve -- decoded wrappers / decode attempts that COMPLETED (an
+  answer or a timeout). Healthy is ~95%; 0% means the decoder is broken.
+  Wrappers carried over to the next scan (resolve deadline, per-scan budget,
+  a held or tripped decoder: news_hunter/gnews_guard.py) are not attempts; a
+  blocked decoder is its own exit (GNEWS_BLOCKED_EXIT, 4).
+* gnews_pending_expired (a COUNT, not a ratio) -- carried-over wrappers this
+  scan dropped unresolved (older than gnews_guard.PENDING_TTL_S, or their story
+  left the window). Trips at 20: deferral that never drains is data loss, and
+  the ratio above cannot see it.
 * registered_feeds -- RSS/sitemap/homepage tasks that returned >= 1 item /
   tasks submitted. Healthy is ~94% (7 of ~120 return 0 on 2026-10-19).
 * gnews_queries -- Google News `site:` queries that returned >= 1 item /
@@ -60,9 +67,22 @@ RULES: tuple[StageRule, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class CountRule:
+    name: str
+    trip_at: int        # trip when the stage's "count" reaches this
+
+
+COUNT_RULES: tuple[CountRule, ...] = (
+    CountRule("gnews_pending_expired", trip_at=20),
+)
+
+
 def new_stage_stats() -> dict[str, dict[str, int]]:
-    """Empty counters, one {"ok", "total"} pair per guarded stage."""
-    return {r.name: {"ok": 0, "total": 0} for r in RULES}
+    """Empty counters: {"ok", "total"} per ratio rule, {"count"} per count rule."""
+    out: dict[str, dict[str, int]] = {r.name: {"ok": 0, "total": 0} for r in RULES}
+    out.update({r.name: {"count": 0} for r in COUNT_RULES})
+    return out
 
 
 def violations(stage_stats: dict[str, dict[str, int]] | None) -> list[str]:
@@ -88,4 +108,8 @@ def violations(stage_stats: dict[str, dict[str, int]] | None) -> list[str]:
             if dead:
                 msg += f" (no items: {', '.join(dead)})"
             out.append(msg)
+    for crule in COUNT_RULES:
+        n = (stats.get(crule.name) or {}).get("count", 0)
+        if n >= crule.trip_at:
+            out.append(f"{crule.name} count={n} reached {crule.trip_at}")
     return out

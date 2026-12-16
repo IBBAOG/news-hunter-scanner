@@ -220,9 +220,11 @@ def test_state_is_atomic_private_pruned_and_survives_a_corrupt_file(monkeypatch,
     st.defer({"url": "https://news.google.com/rss/articles/P1"}, now - 25 * 3600)
     st.defer({"url": "https://news.google.com/rss/articles/P2"}, now)
     out = gnews_guard.save(st, now)
-    assert out["pruned_resolved"] == 1 and out["expired_pending"] == 1
+    assert out["pruned_resolved"] == 1
     data = _state()
-    assert set(data["resolved"]) == {"NEW"} and set(data["pending"]) == {"P2"}
+    # The resolved cache is pruned at save; pending is not (the scan expires
+    # and COUNTS it, see the gnews_pending_expired tests).
+    assert set(data["resolved"]) == {"NEW"} and set(data["pending"]) == {"P1", "P2"}
     assert not [f for f in os.listdir(d) if f.startswith(".gnews_state.")], "no temp file left"
     if os.name == "posix":
         assert os.stat(os.path.join(d, gnews_guard.STATE_FILE)).st_mode & 0o777 == 0o600
@@ -273,3 +275,176 @@ def test_a_plain_decode_failure_is_not_a_block(monkeypatch):
     assert res["gnews_blocked"] is None
     assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 20}
     assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT, "a broken decoder still trips"
+
+
+# -- commit 2: decoded / completed, expired-pending count, keep-alive -------------
+
+def _seed_pending(n, *, age_h=0.0, published_age_h=0.1, start=0):
+    st = gnews_guard.load()
+    now = time.time()
+    for i in range(start, start + n):
+        it = _items([i], age_min=int(published_age_h * 60))[0]
+        st.defer({"url": it.url, "title": it.title, "summary": "", "published_at": it.published_at.isoformat(),
+                  "source_domain": f"www.p{i % 4}.com", "feed_domain": "news.google.com",
+                  "source_lang": None, "matched": ["Petrobras"]}, now - age_h * 3600)
+    gnews_guard.save(st, now)
+
+
+def test_wrappers_cut_by_the_deadline_are_not_failed_attempts(monkeypatch):
+    monkeypatch.setattr(pipeline, "RESOLVE_EXTRA", 0.05)
+    gate = threading.Event()
+
+    class Slow(Decoder):
+        def __call__(self, url, interval=None):
+            gate.wait(2)
+            return super().__call__(url, interval)
+
+    dec, enriched = Slow("ok"), []
+    _stubs(monkeypatch, lambda: _items(range(20)) + _items(range(50, 70), dom="www.ft.com"), dec, enriched)
+    try:
+        res = _run()
+    finally:
+        gate.set()
+        time.sleep(0.3)
+    # 40 submitted, none came back before the deadline: 0 completed attempts, so
+    # nothing to judge -- the 40 are carried over, not a zero yield.
+    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 0}
+    assert res["gnews_guard"]["completed"] == 0
+    assert service._zero_yield_exit(res) == 0
+
+
+@pytest.mark.parametrize("n, trips", [(19, False), (20, True)])
+def test_twenty_carried_over_wrappers_expiring_unresolved_turn_the_scan_red(monkeypatch, n, trips):
+    _seed_pending(n, age_h=25)                       # older than PENDING_TTL_S
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    res = _run()
+    assert dec.calls == [], "an expired wrapper is not decoded"
+    assert res["stage_stats"]["gnews_pending_expired"] == {"count": n}
+    assert res["gnews_guard"]["pending_expired"] == n
+    assert _state()["pending"] == {}
+    assert (service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT) is trips
+
+
+def test_a_carried_over_wrapper_whose_story_left_the_window_counts_as_expired(monkeypatch):
+    _seed_pending(20, age_h=1, published_age_h=30)   # young entry, story older than the 24 h window
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    res = _run()
+    assert res["stage_stats"]["gnews_pending_expired"] == {"count": 20}
+    assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT
+
+
+def test_a_carried_over_wrapper_google_cannot_decode_leaves_the_queue(monkeypatch):
+    _seed_pending(3)
+    dec, enriched = Decoder("fail"), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    res = _run()
+    assert len(dec.calls) == 3
+    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 3}
+    assert _state()["pending"] == {}, "a decode failure is not retried forever (and never 'expires')"
+
+
+def test_a_carried_over_wrapper_resolves_from_the_queue_and_is_enriched(monkeypatch):
+    _seed_pending(3)
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    res = _run()
+    assert sorted(enriched) == sorted(f"https://{_DOM}/business/story-{i}" for i in range(3))
+    assert res["gnews_guard"]["pending_in"] == 3 and _state()["pending"] == {}
+    assert set(_state()["resolved"]) == {f"CBM{i}" for i in range(3)}
+
+
+class _Resp:
+    def __init__(self, status, text=""):
+        self.status_code, self.text = status, text
+        self.content = text.encode()
+
+    def raise_for_status(self):
+        import requests
+
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} Client Error: Too Many Requests for url: x")
+
+
+class _FakeSession:
+    """Answers like Google did from the A1: /articles/ 429, /rss/articles/ the page, then batchexecute."""
+    made: list = []
+
+    def __init__(self):
+        self.cookies = _Jar()
+        self.calls = []
+        _FakeSession.made.append(self)
+
+    def get(self, url, **kw):
+        self.calls.append(("get", url, kw, self.cookies.cleared))
+        if "/rss/articles/" not in url:
+            return _Resp(429)
+        return _Resp(200, '<html><c-wiz><div jscontroller="x" data-n-a-sg="SIG" data-n-a-ts="123"></div></c-wiz></html>')
+
+    def post(self, url, **kw):
+        self.calls.append(("post", url, kw, self.cookies.cleared))
+        inner = json.dumps(["garturlres", "https://www.reuters.com/business/decoded", 1])
+        body = json.dumps([["wrb.fr", "Fbv4je", inner, None, None, None, "generic"], ["di", 10], ["af.httprm", 10, "", 1]])
+        return _Resp(200, ")]}'\n\n" + body)
+
+
+class _Jar:
+    def __init__(self):
+        self.cleared = 0
+
+    def clear(self):
+        self.cleared += 1
+
+
+def test_the_decoder_library_runs_on_kept_alive_sessions():
+    import googlenewsdecoder.new_decoderv2 as impl
+
+    assert isinstance(impl.requests, gnews_guard.KeepAliveRequests), "enrich.py must install the shim"
+
+
+def test_keepalive_one_session_per_thread_cookies_cleared_per_call_timeout_on_every_request(monkeypatch):
+    import googlenewsdecoder.new_decoderv2 as impl
+    import requests
+    from googlenewsdecoder import gnewsdecoder
+
+    _FakeSession.made = []
+    monkeypatch.setattr(impl, "requests", gnews_guard.KeepAliveRequests(requests, session_factory=_FakeSession))
+    out = []
+
+    def work():
+        for i in range(3):
+            out.append(gnewsdecoder(f"https://news.google.com/rss/articles/CBM{i}?oc=5", interval=0))
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert [r["decoded_url"] for r in out] == ["https://www.reuters.com/business/decoded"] * 6, out
+    assert len(_FakeSession.made) == 2, "one Session per thread, reused across that thread's decodes"
+    for s in _FakeSession.made:
+        assert len(s.calls) == 9                         # 3 decodes x (429 page, fallback page, POST)
+        # The jar is cleared before EVERY request (counter increments call by call).
+        assert [c[3] for c in s.calls] == list(range(1, 10))
+        assert all(c[2].get("timeout") == gnews_guard.HTTP_TIMEOUT_S for c in s.calls)
+    assert impl.requests.exceptions is requests.exceptions
+
+
+def test_keepalive_keeps_an_explicit_timeout_and_install_is_idempotent():
+    import requests
+
+    shim = gnews_guard.KeepAliveRequests(requests, session_factory=_FakeSession)
+    _FakeSession.made = []
+    shim.get("https://news.google.com/rss/articles/X", timeout=1.5)
+    assert _FakeSession.made[0].calls[0][2]["timeout"] == 1.5
+
+    class Mod:
+        pass
+
+    m = Mod()
+    m.requests = requests
+    assert gnews_guard.install_keepalive(m) and isinstance(m.requests, gnews_guard.KeepAliveRequests)
+    first = m.requests
+    assert gnews_guard.install_keepalive(m) and m.requests is first
+    assert not gnews_guard.install_keepalive(Mod())

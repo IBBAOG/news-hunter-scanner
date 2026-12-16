@@ -51,6 +51,16 @@ except Exception:  # noqa: BLE001
     )
     gnewsdecoder = None  # type: ignore
 
+if gnewsdecoder is not None:
+    try:
+        import googlenewsdecoder.new_decoderv2 as _gnews_impl  # type: ignore
+
+        from .gnews_guard import install_keepalive
+
+        install_keepalive(_gnews_impl)
+    except Exception as e:  # noqa: BLE001 - keep-alive is an optimisation, never a crash
+        log.warning("googlenewsdecoder keep-alive not installed: %s", e)
+
 # Pool dedicado para gnewsdecoder. A concorrencia e controlada externamente
 # pelo pipeline (fase de pre-resolucao separada), entao 8 workers e suficiente.
 _gnews_ex = ThreadPoolExecutor(max_workers=8, thread_name_prefix="gnews")
