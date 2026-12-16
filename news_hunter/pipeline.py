@@ -1511,7 +1511,8 @@ def run_search(
         _held = gstate.held_reason(_gnews_now)
         DECODER_BREAKER.reset(held_reason=_held)
         if _held:
-            log.error("GNEWS-BLOCKED: Google News decoder %s; wrappers are carried over", _held)
+            (log.warning if allowlist_run else log.error)(
+                "GNEWS-BLOCKED: Google News decoder %s; wrappers are carried over", _held)
         n_gnews_cache = 0
         n_gnews_submitted = 0
         n_gnews_deferred = 0
@@ -1752,8 +1753,16 @@ def run_search(
             }
 
             _gnews_end = time.time()
-            if DECODER_BREAKER.tripped:
-                _blk = gstate.trip(DECODER_BREAKER.reason or "throttled", _gnews_end)
+            # The block verdict is the FULL scan's to give: an allowlist run (the
+            # Brasil Energia job) never writes the state and is judged on its own
+            # source (zero_yield's selected_* rules); a hold it merely honours, or
+            # a trip it cannot persist, must not turn it red and mask its exit 3.
+            _trip_reason = DECODER_BREAKER.verdict()
+            if allowlist_run:
+                if _trip_reason or _held:
+                    log.warning("gnews guard (allowlist run, not judged here): %s", _trip_reason or _held)
+            elif _trip_reason:
+                _blk = gstate.trip(_trip_reason, _gnews_end)
                 gnews_blocked = {"state": "tripped", "reason": _blk["reason"], "until": _blk["until"],
                                  "strikes": _blk["strikes"], "minutes": _blk["minutes"]}
                 log.error(
@@ -1762,7 +1771,9 @@ def run_search(
                 )
             elif _held:
                 gnews_blocked = {"state": "held", "reason": _held, "until": gstate.blocked_until()}
-            elif DECODER_BREAKER.ok > 0:
+            elif DECODER_BREAKER.ok > 0 and DECODER_BREAKER.throttled == 0:
+                # Only a clean scan (answers, not one 429) lifts a lapsed hold and
+                # its strikes: a 1-in-4 success under throttling must not.
                 gstate.clear_block()
             _saved = gnews_guard.save(gstate, _gnews_end) if not allowlist_run else {"saved": False}
             gnews_counts = {
