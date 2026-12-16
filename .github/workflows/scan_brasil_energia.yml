@@ -23,15 +23,28 @@ name: News Hunter - Brasil Energia scan
 # pages all failed), 1 a crash or a save that wrote nothing, 2 missing env / a
 # misconfigured source filter / BE credentials missing.
 #
+# TRIGGERS (2026-12-16): the native cron below fired no slot after the move to
+# this repo. The clock is scan.yml, dispatched by cron-job.org every 5 min: its
+# run created in a :25-:29 or :55-:59 window dispatches this workflow on main
+# (job dispatch_brasil_energia, scripts/brasil_energia_slot.py), about every
+# 30 min. The cron stays as a backup. The concurrency group queues a run behind
+# a running one, never beside it; a cron run right after a dispatched one costs
+# one more scan (8 s on 2026-12-16) on the cached session, and rows upsert on
+# url. Manual dispatches work as before.
+#
+# STATE: this allowlist run only READS the Google News guard's state file
+# (gnews_guard.load(readonly=True) takes no flock; save() is skipped), so it
+# never waits on a scan.yml job saving it. Its own on-disk state is the be-auth
+# session cache, which the full scan (SCAN_SKIP_SOURCES) never logs into.
+#
 # The be-auth session is cached outside the checkout
 # (BRASIL_ENERGIA_SESSION_CACHE, set by .github/actions/scanner-venv), so a
 # 30-min run reuses it (6 h max) instead of logging in every time.
 
 on:
   schedule:
-    # Every 30 min, the SectorData job's slots. Native cron drops slots: a
-    # punctual dispatcher (the A1 scheduler or cron-job.org) can POST
-    # workflow_dispatch; never add a `required: true` input.
+    # Backup only (see TRIGGERS): native cron drops slots. Never add a
+    # `required: true` input: scan.yml's dispatch sends none and would fail.
     - cron: '27,57 * * * *'
   workflow_dispatch:
 

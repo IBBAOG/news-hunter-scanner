@@ -36,3 +36,29 @@ jobs:
           # 2026-11-03 16:25 UTC) turns THAT job red instead of hiding inside a
           # green full scan.
           SCAN_SKIP_SOURCES: brasil_energia
+
+  dispatch_brasil_energia:
+    # Brasil Energia's 30-min clock (scripts/brasil_energia_slot.py): the run
+    # of this workflow created in a :25-:29 or :55-:59 window dispatches
+    # scan_brasil_energia.yml, whose native cron drops slots. Its own job so
+    # that only this short step holds a token that can dispatch workflows
+    # (actions: write); the scan job keeps contents: read. continue-on-error:
+    # a failed dispatch never turns the scan red; the BE workflow's silence
+    # check in the SectorData pager covers it.
+    runs-on: [self-hosted, linux, scanner]
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/scanner-venv
+
+      - name: Dispatch the Brasil Energia scan in its slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m scripts.brasil_energia_slot dispatch
