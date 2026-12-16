@@ -41,12 +41,14 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlparse
+
+from .brasilenergia_auth import _atomic_private_write
 
 try:  # POSIX only; the tests also run on Windows, where the lock is a no-op.
     import fcntl
@@ -74,6 +76,10 @@ PENDING_TTL_S = 24 * 3600
 #: Per-request timeout of the keep-alive shim (the library passes none, so a
 #: hung socket used to pin a decoder thread for good).
 HTTP_TIMEOUT_S = 6.0
+#: Window of the rolling judgement (zero_yield): with a warm cache a scan
+#: completes few decodes, under the rules' minimum sample, so the last
+#: ROLLING_WINDOW_S of scans are judged together (6 scans at the 5-min cadence).
+ROLLING_WINDOW_S = 30 * 60
 #: Decoder calls a single scan may start. A steady scan needs far fewer once
 #: the cache is warm (only new wrappers); this bounds the burst after a cold
 #: start or a lifted hold. Measured 2026-12-16: the A1 was hard-blocked after
@@ -83,6 +89,11 @@ DECODES_PER_SCAN = 100
 
 class GNewsDeferred(Exception):
     """A wrapper not decoded on purpose (decoder held or throttled): retry next scan."""
+
+
+class GNewsTransient(Exception):
+    """A decode attempt lost to a timeout or a transport error, not to Google's answer:
+    a completed FAILED attempt (counted in the ratio) whose wrapper stays queued."""
 
 
 def wrapper_key(url: str) -> str:
@@ -209,16 +220,21 @@ def install_keepalive(decoder_module) -> bool:
 
 
 def classify_failure(res: object) -> str:
-    """throttled | sorry | failed, from a googlenewsdecoder failure dict.
+    """throttled | sorry | transport | failed, from a googlenewsdecoder failure dict.
 
     requests' own wording only ("429 Client Error", "Too Many Requests"): a bare
-    "429" also matches an article id or a timestamp in the message.
+    "429" also matches an article id or a timestamp in the message. `transport`
+    is a request that got no answer from Google (connection error, read
+    timeout, a 5xx); `failed` is Google's real answer (no data attributes, a
+    parse error, an invalid url, a 4xx): the wrapper cannot be decoded.
     """
     msg = str(res.get("message", "")) if isinstance(res, dict) else str(res)
     if "google.com/sorry" in msg:
         return "sorry"
     if "429 Client Error" in msg or "Too Many Requests" in msg:
         return "throttled"
+    if msg.startswith("Request error") and "Client Error" not in msg:
+        return "transport"
     return "failed"
 
 
@@ -273,6 +289,12 @@ def _sanitize(data: dict, path: str) -> dict:
             pending[k] = v
         else:
             bad += 1
+    history = []
+    for row in data.get("history") or [] if isinstance(data.get("history"), list) else ():
+        if isinstance(row, list) and len(row) == 4 and all(_num(x) is not None for x in row):
+            history.append([float(x) for x in row])
+        else:
+            bad += 1
     raw_block = data.get("block") or {}
     block = {}
     if isinstance(raw_block, dict) and raw_block:
@@ -285,7 +307,8 @@ def _sanitize(data: dict, path: str) -> dict:
         bad += 1
     if bad:
         log.warning("gnews state %s: %d malformed entr(y/ies) dropped", path, bad)
-    return {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block}
+    return {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block,
+            "history": history}
 
 
 def _read(path: str) -> dict:
@@ -309,11 +332,22 @@ class GNewsState:
     resolved: dict[str, list] = field(default_factory=dict)   # key -> [url, domain, ts]
     pending: dict[str, dict] = field(default_factory=dict)    # key -> item fields + matched + first_seen
     block: dict = field(default_factory=dict)                 # until, strikes, reason, since
+    history: list[list[float]] = field(default_factory=list)  # [ts, decoded, completed, expired] per scan
     # this scan's deltas, merged into the file at save time
     new_resolved: dict[str, list] = field(default_factory=dict)
     new_pending: dict[str, dict] = field(default_factory=dict)
     done_pending: set[str] = field(default_factory=set)
     new_block: dict | None = None
+    new_history: list[list[float]] = field(default_factory=list)
+
+    # -- rolling judgement -------------------------------------------------
+    def record_scan(self, now: float, decoded: int, completed: int, expired: int) -> None:
+        self.new_history.append([now, float(decoded), float(completed), float(expired)])
+
+    def rolling(self, now: float) -> tuple[int, int, int]:
+        """(decoded, completed, expired) over ROLLING_WINDOW_S, this scan's record included."""
+        rows = [r for r in self.history + self.new_history if now - r[0] <= ROLLING_WINDOW_S]
+        return (int(sum(r[1] for r in rows)), int(sum(r[2] for r in rows)), int(sum(r[3] for r in rows)))
 
     # -- block -------------------------------------------------------------
     def blocked_until(self) -> float:
@@ -386,6 +420,7 @@ def load(*, readonly: bool = False) -> GNewsState:
         resolved=dict(data.get("resolved") or {}),
         pending=dict(data.get("pending") or {}),
         block=dict(data.get("block") or {}),
+        history=list(data.get("history") or []),
     )
 
 
@@ -417,10 +452,13 @@ def save(state: GNewsState, now: float | None = None) -> dict:
                     block = state.new_block
             n_res0 = len(resolved)
             resolved = {k: v for k, v in resolved.items() if now - float(v[2]) <= RESOLVED_TTL_S}
+            history = [r for r in list(disk.get("history") or []) + state.new_history
+                       if now - r[0] <= ROLLING_WINDOW_S]
             # Pending entries are NOT pruned here: expiry is the scan's job
             # (pipeline.run_search), which counts it (zero_yield's
             # gnews_pending_expired). A silent prune would be uncounted loss.
-            doc = {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block}
+            doc = {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block,
+                   "history": history}
             # Temp files are only ever created under this lock, so any found
             # now is a crashed writer's leftover.
             for name in os.listdir(state.directory):
@@ -429,18 +467,8 @@ def save(state: GNewsState, now: float | None = None) -> dict:
                         os.unlink(os.path.join(state.directory, name))
                     except OSError:
                         pass
-            fd, tmp = tempfile.mkstemp(prefix=".gnews_state.", dir=state.directory)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(doc, f, separators=(",", ":"))
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, path)
-            except BaseException:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            # 0600 from creation, temp name `.gnews_state.json.<pid>.tmp`, os.replace.
+            _atomic_private_write(Path(path), json.dumps(doc, separators=(",", ":")))
     except OSError as e:
         log.warning("gnews state %s not saved (%s)", path, e)
         return {"saved": False}

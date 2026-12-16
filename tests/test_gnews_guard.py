@@ -122,7 +122,7 @@ def test_a_run_of_429s_opens_the_breaker_defers_the_rest_and_holds_the_decoder(m
     assert len(st["pending"]) == 30
     assert st["block"]["until"] == pytest.approx(blk["until"])
     # 30 submitted, all 30 deferred by the guard: nothing judged as a decoder failure.
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 0}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 0)
     # Deferred wrappers are not a zero yield: the exit is the block's, not 3.
     assert service._zero_yield_exit(res) == service.GNEWS_BLOCKED_EXIT
 
@@ -274,7 +274,7 @@ def test_a_plain_decode_failure_is_not_a_block(monkeypatch):
     res = _run()
     assert len(dec.calls) == 20                      # per-domain resolve cap, as before
     assert res["gnews_blocked"] is None
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 20}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 20)
     assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT, "a broken decoder still trips"
 
 
@@ -525,7 +525,7 @@ def test_wrappers_cut_by_the_deadline_are_not_failed_attempts(monkeypatch):
         time.sleep(0.3)
     # 40 submitted, none came back before the deadline: 0 completed attempts, so
     # nothing to judge -- the 40 are carried over, not a zero yield.
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 0}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 0)
     assert res["gnews_guard"]["completed"] == 0
     assert service._zero_yield_exit(res) == 0
 
@@ -537,7 +537,7 @@ def test_twenty_carried_over_wrappers_expiring_unresolved_turn_the_scan_red(monk
     _stubs(monkeypatch, lambda: [], dec, enriched)
     res = _run()
     assert dec.calls == [], "an expired wrapper is not decoded"
-    assert res["stage_stats"]["gnews_pending_expired"] == {"count": n}
+    assert res["stage_stats"]["gnews_pending_expired"]["count"] == n
     assert res["gnews_guard"]["pending_expired"] == n
     assert _state()["pending"] == {}
     assert (service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT) is trips
@@ -548,7 +548,7 @@ def test_a_carried_over_wrapper_whose_story_left_the_window_counts_as_expired(mo
     dec, enriched = Decoder("ok"), []
     _stubs(monkeypatch, lambda: [], dec, enriched)
     res = _run()
-    assert res["stage_stats"]["gnews_pending_expired"] == {"count": 20}
+    assert res["stage_stats"]["gnews_pending_expired"]["count"] == 20
     assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT
 
 
@@ -558,7 +558,7 @@ def test_a_carried_over_wrapper_google_cannot_decode_leaves_the_queue(monkeypatc
     _stubs(monkeypatch, lambda: [], dec, enriched)
     res = _run()
     assert len(dec.calls) == 3
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 3}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 3)
     assert _state()["pending"] == {}, "a decode failure is not retried forever (and never 'expires')"
 
 
@@ -665,3 +665,176 @@ def test_keepalive_keeps_an_explicit_timeout_and_install_is_idempotent():
     first = m.requests
     assert gnews_guard.install_keepalive(m) and m.requests is first
     assert not gnews_guard.install_keepalive(Mod())
+
+
+# -- review round 1, part 2: F7-F11 -----------------------------------------------------
+
+class Hang(Decoder):
+    def __init__(self, secs, mode="ok"):
+        super().__init__(mode)
+        self.secs = secs
+
+    def __call__(self, url, interval=None):
+        time.sleep(self.secs)
+        return super().__call__(url, interval)
+
+
+class Transport(Decoder):
+    """Google never answered: what requests reports for a dropped connection or a 5xx."""
+
+    def __init__(self, message):
+        super().__init__("ok")
+        self.message = message
+
+    def __call__(self, url, interval=None):
+        with self._lock:
+            self.calls.append(url)
+        return {"status": False, "message": self.message}
+
+
+def _spread(n):
+    return [it for d in range(4) for it in _items(range(100 * d, 100 * d + n // 4), dom=f"www.s{d}.com")]
+
+
+def test_f9_timeouts_are_completed_failures_and_trip(monkeypatch):
+    # The reviewer's P1: the real resolver, every decode outliving its timeout.
+    monkeypatch.setattr(enrich, "_GNEWS_TIMEOUT", 0.05)
+    dec, enriched = Hang(0.4), []
+    _stubs(monkeypatch, lambda: _spread(40), dec, enriched)
+    try:
+        res = _run()
+    finally:
+        time.sleep(0.5)
+    rs = res["stage_stats"]["gnews_resolve"]
+    assert (rs["ok"], rs["total"]) == (0, 40)
+    assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT
+
+
+@pytest.mark.parametrize("message", [
+    "Request error in get_decoding_params with RSS URL: HTTPSConnectionPool(host='news.google.com', port=443): Read timed out.",
+    "Request error in decode_url: 503 Server Error: Service Unavailable for url: https://news.google.com/_/x",
+    "Request error in get_decoding_params with RSS URL: ('Connection aborted.', ConnectionResetError(104))",
+])
+def test_f7_a_carried_over_wrapper_survives_a_transport_error_but_counts_as_failed(monkeypatch, message):
+    _seed_pending(5)
+    dec, enriched = Transport(message), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    res = _run()
+    assert len(dec.calls) == 5
+    rs = res["stage_stats"]["gnews_resolve"]
+    assert (rs["ok"], rs["total"]) == (0, 5), "completed failures, in the ratio"
+    st = _state()
+    assert len(st["pending"]) == 5 and all(e["tries"] == 2 for e in st["pending"].values())
+
+
+def test_f7_a_timed_out_wrapper_stays_queued_even_when_the_feed_dropped_it(monkeypatch):
+    _seed_pending(5)
+    monkeypatch.setattr(enrich, "_GNEWS_TIMEOUT", 0.05)
+    dec, enriched = Hang(0.3), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    try:
+        res = _run()
+    finally:
+        time.sleep(0.4)
+    assert len(_state()["pending"]) == 5
+    assert res["stage_stats"]["gnews_resolve"]["total"] == 5
+
+
+def test_f7_googles_own_answers_are_definitive():
+    for msg in ("Failed to fetch data attributes from Google News with the RSS URL.",
+                "Parsing error in decode_url: Expecting value: line 1 column 1",
+                "Invalid Google News URL format.",
+                "Request error in get_decoding_params with RSS URL: 404 Client Error: Not Found for url: x"):
+        assert gnews_guard.classify_failure({"message": msg}) == "failed", msg
+    assert gnews_guard.classify_failure({"message": "Request error in decode_url: 502 Server Error: x"}) == "transport"
+
+
+def _seed_history(rows):
+    st = gnews_guard.load()
+    st.new_history = [list(map(float, r)) for r in rows]
+    gnews_guard.save(st)
+
+
+def test_f8_a_warm_cache_broken_decoder_is_judged_on_the_last_30_minutes(monkeypatch):
+    dec, enriched = Decoder("fail"), []
+    feed = {"ids": range(0, 8)}
+    _stubs(monkeypatch, lambda: _items(feed["ids"]), dec, enriched)
+    exits = []
+    for k in range(3):                                # 8 new wrappers a scan: under min_total=20 alone
+        feed["ids"] = range(10 * k, 10 * k + 8)
+        res = _run()
+        exits.append(service._zero_yield_exit(res))
+        assert res["stage_stats"]["gnews_resolve"]["total"] == 8
+    assert exits == [0, 0, service.ZERO_YIELD_EXIT], exits       # 0/8, 0/16, then 0/24 over 30 min
+    assert res["stage_stats"]["gnews_resolve"]["rolling_total"] == 24
+
+
+def test_f8_old_scans_fall_out_of_the_window_and_good_ones_dilute(monkeypatch):
+    now = time.time()
+    # Written directly, as a save made an hour ago would have left it: the
+    # hour-old row is still on disk and must be out of the window at read time.
+    _write_state({"version": 1, "resolved": {}, "pending": {}, "block": {},
+                  "history": [[now - 3600, 0, 100, 0], [now - 300, 30, 30, 0]]})  # old failure, recent success
+    dec, enriched = Decoder("fail"), []
+    _stubs(monkeypatch, lambda: _items(range(8)), dec, enriched)
+    res = _run()
+    rs = res["stage_stats"]["gnews_resolve"]
+    assert (rs["rolling_ok"], rs["rolling_total"]) == (30, 38)
+    assert service._zero_yield_exit(res) == 0
+    assert len(_state()["history"]) == 2, "the hour-old row is pruned at save"
+
+
+def test_f8_an_allowlist_run_is_not_judged_on_the_full_scans_history(monkeypatch):
+    now = time.time()
+    _write_state({"version": 1, "resolved": {}, "pending": {}, "block": {},
+                  "history": [[now - 300, 0, 30, 25]]})        # full scans: broken decoder, 25 expired
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: _be_items() + _items(range(3)), dec, enriched)
+    monkeypatch.setattr(pipeline, "is_allowlist_run", lambda: True)
+    res = _run()
+    assert "rolling_total" not in res["stage_stats"]["gnews_resolve"]
+    assert "rolling_count" not in res["stage_stats"]["gnews_pending_expired"]
+    assert service._zero_yield_exit(res) == 0
+
+
+def test_f11_expired_wrappers_add_up_over_the_window(monkeypatch):
+    now = time.time()
+    _seed_history([[now - 600, 0, 0, 12]])
+    _seed_pending(10, age_h=25)
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    res = _run()
+    ex = res["stage_stats"]["gnews_pending_expired"]
+    assert ex["count"] == 10 and ex["rolling_count"] == 22
+    assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT
+
+
+def test_f10_the_decoder_timeout_fits_inside_the_resolve_deadline():
+    # A timeout longer than the deadline turns every slow decode into a
+    # carried-over wrapper that is never judged (the reviewer's P1b).
+    assert enrich._GNEWS_TIMEOUT < pipeline.RESOLVE_EXTRA
+
+
+def test_f10_a_decode_still_queued_at_its_timeout_never_runs_late(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(enrich, "_GNEWS_TIMEOUT", 0.05)
+    monkeypatch.setattr(enrich, "_gnews_ex", ThreadPoolExecutor(max_workers=1))
+    dec = Hang(0.4)
+    monkeypatch.setattr(enrich, "gnewsdecoder", dec)
+    for i in range(2):                                # the 2nd waits behind the 1st, then times out
+        with pytest.raises(gnews_guard.GNewsTransient):
+            enrich._resolve_google_news_url(f"https://news.google.com/rss/articles/CBM{i}")
+    time.sleep(1.3)
+    assert len(dec.calls) == 1, "the queued decode was cancelled, not run after its caller gave up"
+
+
+def test_f10_the_shim_leaves_the_global_requests_module_alone():
+    # The reviewer's P3: only the decoder module's `requests` is wrapped.
+    import googlenewsdecoder.new_decoderv2 as impl
+    import requests
+
+    from news_hunter import fetcher
+
+    assert isinstance(impl.requests, gnews_guard.KeepAliveRequests)
+    assert fetcher.requests is requests and requests.get.__module__ == "requests.api"

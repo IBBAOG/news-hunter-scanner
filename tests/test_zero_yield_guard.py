@@ -170,7 +170,7 @@ def _scan(monkeypatch, n_wrappers: int, decode, *, collect=None, upsert=None):
 
 def test_scan_with_broken_decoder_exits_nonzero(monkeypatch, caplog):
     res = _scan(monkeypatch, 40, decode=False)
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 40}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 40)
     with caplog.at_level(logging.ERROR, logger="news_hunter_service"):
         code = news_hunter_service._zero_yield_exit(res)
     assert code == news_hunter_service.ZERO_YIELD_EXIT != 0
@@ -180,7 +180,7 @@ def test_scan_with_broken_decoder_exits_nonzero(monkeypatch, caplog):
 
 def test_scan_with_working_decoder_exits_zero(monkeypatch):
     res = _scan(monkeypatch, 40, decode=True)
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 40, "total": 40}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (40, 40)
     assert news_hunter_service._zero_yield_exit(res) == 0
 
 
@@ -190,7 +190,7 @@ def test_real_resolver_with_missing_decoder_trips(monkeypatch):
     resolver hands every wrapper back undecoded."""
     monkeypatch.setattr(enrich, "gnewsdecoder", None)
     res = _scan(monkeypatch, 40, decode=None)
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 40}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 40)
     assert news_hunter_service._zero_yield_exit(res) == news_hunter_service.ZERO_YIELD_EXIT
 
 

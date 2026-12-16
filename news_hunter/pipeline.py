@@ -27,7 +27,7 @@ from .date_credibility import (
 )
 from . import gnews_guard
 from .enrich import _resolve_google_news_url, enrich_item, fetch_page_evidence, source_name_for
-from .gnews_guard import DECODER_BREAKER, GNewsDeferred, wrapper_key
+from .gnews_guard import DECODER_BREAKER, GNewsDeferred, GNewsTransient, wrapper_key
 from .fetcher import RawItem, iter_collect
 
 from .filter import matches_keywords, strip_related, within_window
@@ -1505,7 +1505,8 @@ def run_search(
         # --- Google News decoder guard (gnews_guard.py) ----------------------
         # Resolved-link cache (decode each wrapper once), carry-over of the
         # wrappers this scan cannot decode, and the hold after a block. An
-        # allowlist run reads it (cache + hold) but never writes it.
+        # allowlist run reads it (cache + hold) but never writes it: its state
+        # is loaded read-only (no directory), so save() is a no-op there.
         _gnews_now = time.time()
         gstate = gnews_guard.load(readonly=allowlist_run)
         _held = gstate.held_reason(_gnews_now)
@@ -1530,8 +1531,7 @@ def run_search(
         def _defer(it: RawItem, matched: list[str]) -> None:
             nonlocal n_gnews_deferred
             n_gnews_deferred += 1
-            if not allowlist_run:
-                gstate.defer(_item_fields(it, matched), time.time())
+            gstate.defer(_item_fields(it, matched), time.time())
 
         def _to_enrich(it: RawItem, matched: list[str], resolved_url: str, resolved_domain: str) -> None:
             """A resolved wrapper (decoded now or from the cache) -> exclusion, cap, enrich."""
@@ -1732,18 +1732,23 @@ def run_search(
                 except GNewsDeferred:
                     _defer(it, matched)       # held / 429 / sorry: not an attempt
                     continue
+                except GNewsTransient:
+                    # Timeout / transport error: a FAILED attempt (counted), but
+                    # Google never answered for this wrapper -- it stays queued.
+                    n_completed += 1
+                    _defer(it, matched)
+                    continue
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"resolve {it.url}: {e!s}")
                     resolved_url, resolved_domain = it.url, it.source_domain
                 n_completed += 1
                 if resolved_url.startswith("https://news.google.com/"):
-                    # Google could not decode it: a failure, not a deferral. Off the
+                    # Google's answer: it cannot be decoded. A failure, off the
                     # carry-over (re-collected next scan if still in the feed).
                     gstate.drop_pending(wrapper_key(it.url))
                     continue
                 n_decoded += 1
-                if not allowlist_run:
-                    gstate.remember(it.url, resolved_url, resolved_domain, time.time())
+                gstate.remember(it.url, resolved_url, resolved_domain, time.time())
                 _to_enrich(it, matched, resolved_url, resolved_domain)
             for fut in nd_resolve:
                 fut.cancel()
@@ -1756,6 +1761,12 @@ def run_search(
             # 4); deferral that never drains is the expired COUNT below.
             stage_stats["gnews_resolve"] = {"ok": n_decoded, "total": n_completed}
             stage_stats["gnews_pending_expired"] = {"count": n_pending_expired}
+            if not allowlist_run:
+                # Rolling judgement (zero_yield.py): the last 30 min of full scans.
+                gstate.record_scan(time.time(), n_decoded, n_completed, n_pending_expired)
+                _r_ok, _r_total, _r_expired = gstate.rolling(time.time())
+                stage_stats["gnews_resolve"].update(rolling_ok=_r_ok, rolling_total=_r_total)
+                stage_stats["gnews_pending_expired"]["rolling_count"] = _r_expired
             if n_pending_expired:
                 log.warning("gnews guard: %d carried-over wrappers expired unresolved", n_pending_expired)
 
@@ -1782,7 +1793,7 @@ def run_search(
                 # Only a clean scan (answers, not one 429) lifts a lapsed hold and
                 # its strikes: a 1-in-4 success under throttling must not.
                 gstate.clear_block()
-            _saved = gnews_guard.save(gstate, _gnews_end) if not allowlist_run else {"saved": False}
+            _saved = gnews_guard.save(gstate, _gnews_end)
             gnews_counts = {
                 "cache_hit": n_gnews_cache, "submitted": n_gnews_submitted,
                 "completed": n_completed, "deferred": n_gnews_deferred,
