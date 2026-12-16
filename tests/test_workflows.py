@@ -142,7 +142,7 @@ def test_scan_yml_is_one_ephemeral_job_that_skips_brasil_energia():
     wf = _load(ROOT / ".github" / "workflows" / "scan.yml")
     assert list(wf["jobs"]) == ["scan"]
     assert wf["concurrency"] == {"group": "scanner", "cancel-in-progress": True}
-    assert set(_triggers(wf)) == {"workflow_dispatch"}, "cron-job.org dispatches it every 5 min"
+    assert set(_triggers(wf)) == {"workflow_dispatch"}, "dispatched every 5 min by the SectorData scheduler via workflow_dispatch"
     env = next(s["env"] for s in wf["jobs"]["scan"]["steps"] if "news_hunter_service.py" in s.get("run", ""))
     assert env["SCAN_SKIP_SOURCES"] == "brasil_energia"
     assert env["NEWS_HUNTER_GNEWS_GUARD"] == "ephemeral"
