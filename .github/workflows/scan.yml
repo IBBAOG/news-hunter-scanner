@@ -1,8 +1,8 @@
 name: News Hunter scan
 
 on:
-  # Disparado pelo cron-job.org a cada 5 min via workflow_dispatch.
-  # Nao ha cron interno — GHA schedule e não-confiavel em intervalos curtos.
+  # Dispatched every 5 min by the SectorData scheduler via workflow_dispatch.
+  # No `schedule:` here: GitHub's schedule is unreliable at short intervals.
   workflow_dispatch:
 
 permissions:

@@ -4799,9 +4799,9 @@ def google_news_site_queries_en(domains: list[str], keywords: list[str], hours: 
 # THE FIX: do not query every EN domain on every scan. Partition the list into
 # `cohorts = ceil(len(domains) / per_scan)` contiguous, balanced blocks and query
 # exactly ONE block per scan, chosen from a TIME BUCKET rather than from stored
-# state (the scanner is a stateless `--once` job fired by cron-job.org every
-# 5 min; there is nowhere to keep a rotation pointer, and a crashed scan must not
-# skip a cohort forever):
+# state (the scanner is a stateless `--once` job dispatched every 5 min by the
+# SectorData scheduler via workflow_dispatch; there is nowhere to keep a rotation
+# pointer, and a crashed scan must not skip a cohort forever):
 #
 #     index = floor(unix_seconds / GNEWS_COHORT_BUCKET_SECONDS) % cohorts
 #
@@ -4839,8 +4839,9 @@ def google_news_site_queries_en(domains: list[str], keywords: list[str], hours: 
 EN_GNEWS_QUERIES_PER_SCAN = 34
 # Same for the PT list (NO_RSS_DOMAINS, 16 today -> cohorts == 1, unchanged).
 PT_GNEWS_QUERIES_PER_SCAN = 16
-# Bucket width. Matches the cron-job.org scan cadence: one bucket per scan, so
-# consecutive scans land on consecutive cohorts.
+# Bucket width. Matches the scan cadence (dispatched every 5 min by the SectorData
+# scheduler via workflow_dispatch): one bucket per scan, so consecutive scans land
+# on consecutive cohorts.
 GNEWS_COHORT_BUCKET_SECONDS = 300
 
 
