@@ -1,9 +1,11 @@
 name: Diagnose feed
 
-# Manual-only. Runs scripts/diagnose_feed.py on the SAME runner image the
-# scanner uses, so we can see how a feed behaves from a datacenter IP
-# (WAF challenge / 403 / CDN cache-miss latency) instead of guessing from a
-# residential connection. No schedule, no secrets — costs nothing at rest.
+# Manual-only. Runs scripts/diagnose_feed.py on the SAME runner the scanner
+# uses, so we can see how a feed behaves from the scanner's IP (WAF challenge /
+# 403 / CDN cache-miss latency) instead of guessing from a residential
+# connection. Since 2026-12 that runner is self-hosted on the Oracle A1 (an
+# Oracle Cloud datacenter IP, no longer a GitHub-hosted Azure one). No schedule,
+# no secrets.
 
 on:
   workflow_dispatch:
@@ -17,18 +19,24 @@ on:
         required: false
         default: '20'
 
+permissions:
+  contents: read
+
 jobs:
   diagnose:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-          cache: pip
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      - uses: ./.github/actions/scanner-venv
 
-      - run: python -m scripts.diagnose_feed "${{ inputs.url }}" --timeout "${{ inputs.timeout }}"
+      # Inputs travel through the environment, never inlined into the command
+      # (a raw URL's `&` would background the rest of the line, and on a
+      # self-hosted runner an inlined input is shell code on the host).
+      - env:
+          URL: ${{ inputs.url }}
+          TIMEOUT: ${{ inputs.timeout }}
+        run: python -m scripts.diagnose_feed "$URL" --timeout "$TIMEOUT"

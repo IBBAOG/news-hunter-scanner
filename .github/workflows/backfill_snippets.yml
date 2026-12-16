@@ -38,26 +38,27 @@ on:
     # settled so a run repairs a whole day at once.
     - cron: '20 3 * * *'
 
+permissions:
+  contents: read
+
 concurrency:
   group: backfill-snippets
   cancel-in-progress: false
 
 jobs:
   backfill:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 20
+    # Long maintenance: one at a time across the repo (.github/actions/scanner-venv).
+    concurrency:
+      group: scanner-maintenance
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip` here on purpose. Paired with the --no-cache-dir install
-      # below, setup-python's POST step finds no /home/runner/.cache/pip and
-      # fails the whole job in cleanup — a red run on top of a successful
-      # backfill, which is the worst kind of red for a job that runs daily.
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      - uses: ./.github/actions/scanner-venv
 
       - env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

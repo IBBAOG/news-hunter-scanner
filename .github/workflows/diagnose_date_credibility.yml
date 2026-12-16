@@ -52,20 +52,23 @@ on:
         required: false
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   diagnose:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 20
+    # Long maintenance: one at a time across the repo (.github/actions/scanner-venv).
+    concurrency:
+      group: scanner-maintenance
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
-
-      # No `cache: pip`: with --no-cache-dir the post step fails the job on a
-      # missing ~/.cache/pip (same fix as measure_source.yml, 2026-09-14).
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
 
-      - run: pip install --no-cache-dir -r requirements.txt
+      - uses: ./.github/actions/scanner-venv
 
       # Inputs travel through the environment, never inlined into the command
       # (a raw URL's `&` would background the rest of the line -- see

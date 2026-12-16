@@ -77,6 +77,7 @@ from news_hunter.sources import (
     is_sitemap_url,
 )
 from news_hunter.store import get_config
+from scripts._public_url import refuse_non_public
 
 
 def _keyword_provenance(keywords: list[str], exact: set[str]) -> str:
@@ -210,6 +211,10 @@ def main(argv: list[str] | None = None) -> int:
              "registration, and 'did the registration actually land?' after one",
     )
     args = ap.parse_args(argv)
+    refused = refuse_non_public(args.urls)
+    if refused:
+        print(refused, flush=True)
+        return 2
 
     cfg = get_config()
     keywords: list[str] = cfg["keywords"]

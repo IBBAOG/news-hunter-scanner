@@ -25,6 +25,7 @@ import feedparser
 import requests
 
 from news_hunter.fetcher import FEED_TIMEOUT, USER_AGENT, _fetch_one
+from scripts._public_url import refuse_non_public
 
 ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.5"
 
@@ -117,6 +118,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--repeat", type=int, default=2, help="how many scanner-timeout attempts (default 2)")
     args = ap.parse_args(argv)
+    refused = refuse_non_public([args.url])
+    if refused:
+        print(refused, flush=True)
+        return 2
 
     print(f"diagnosing    : {args.url}", flush=True)
     print(f"scanner FEED_TIMEOUT = {FEED_TIMEOUT}s", flush=True)

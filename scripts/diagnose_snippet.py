@@ -28,6 +28,7 @@ import time
 
 from news_hunter._clipinator_shim import _extract, fetch_html, resolve_extractor_domain
 from news_hunter.enrich import enrich_item
+from scripts._public_url import refuse_non_public
 from news_hunter.fetcher import RawItem
 from news_hunter.store import normalize_url
 
@@ -114,6 +115,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("urls", nargs="+", help="article URLs to diagnose")
     args = ap.parse_args(argv)
+    refused = refuse_non_public(args.urls)
+    if refused:
+        print(refused, flush=True)
+        return 2
     for url in args.urls:
         diagnose(url)
     return 0

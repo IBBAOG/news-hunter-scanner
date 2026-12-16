@@ -103,6 +103,7 @@ from news_hunter.enrich import source_name_for
 from news_hunter.fetcher import RawItem, _fetch_one, _fetch_standard_sitemap, feed_label
 from news_hunter.filter import within_window
 from news_hunter.sources import LANGUAGES, all_rss_feeds, all_standard_sitemaps
+from scripts._public_url import refuse_non_public
 
 PAGE_WORKERS = 24
 PAGE_TIMEOUT = 8
@@ -784,6 +785,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="with --full-scan: switch Stage 4b off (the A side of an A/B timing)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print every sampled page")
     args = ap.parse_args(argv)
+    # --dry-run / --feeds are dispatch inputs (a self-hosted runner): public http(s) only.
+    refused = refuse_non_public(([args.dry_run] if args.dry_run else []) + list(args.feeds))
+    if refused:
+        print(refused, flush=True)
+        return 2
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s", stream=sys.stdout)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     if args.titles:
