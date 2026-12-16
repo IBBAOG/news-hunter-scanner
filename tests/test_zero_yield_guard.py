@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import news_hunter_service  # noqa: E402
-from news_hunter import enrich, fetcher, pipeline, store, supabase_sync  # noqa: E402
+from news_hunter import gnews_guard, enrich, fetcher, pipeline, store, supabase_sync  # noqa: E402
 from news_hunter.fetcher import RawItem  # noqa: E402
 from news_hunter.zero_yield import COUNT_RULES, RULES, new_stage_stats, violations  # noqa: E402
 
@@ -51,10 +51,16 @@ def test_the_incident_trips_gnews_resolve():
     assert msgs[0].startswith("gnews_resolve ok=0/400 (0%)")
 
 
-def test_small_sample_is_not_judged():
-    # 19 wrappers all failing is a quiet scan, not a broken stage.
-    assert violations({"gnews_resolve": {"ok": 0, "total": 19}}) == []
-    assert violations({"gnews_resolve": {"ok": 0, "total": 20}}) != []
+def test_small_sample_is_not_judged_on_its_ratio():
+    # 1 of 19 decoded is a quiet scan, not a broken stage ...
+    assert violations({"gnews_resolve": {"ok": 1, "total": 19}}) == []
+    assert violations({"gnews_resolve": {"ok": 1, "total": 20}}) != []
+    # ... but not one success in zero_floor (5) attempts is (review round 2, B2).
+    assert violations({"gnews_resolve": {"ok": 0, "total": 4}}) == []
+    msgs = violations({"gnews_resolve": {"ok": 0, "total": 5}})
+    assert msgs == ["gnews_resolve ok=0/5: not one success in 5+ attempts"]
+    # Rules without a floor keep the old small-sample silence.
+    assert violations({"registered_feeds": {"ok": 0, "total": 19}}) == []
 
 
 def test_ratio_boundary_is_strict():
@@ -136,6 +142,8 @@ def _scan(monkeypatch, n_wrappers: int, decode, *, collect=None, upsert=None):
         pipeline, "get_config",
         lambda: {"keywords": ["oil"], "exact_keywords": set(), "window_hours": 24},
     )
+    # The decode pacing (gnews_guard.PACE_FLOOR) is not under test here.
+    monkeypatch.setattr(gnews_guard, "PACE_FLOOR", gnews_guard.DECODES_PER_SCAN)
     # Spread across domains so the per-domain resolve cap (20) is not the limit.
     items = [
         RawItem(url=f"https://news.google.com/rss/articles/CBM{i}",

@@ -255,11 +255,11 @@ def _resolve_google_news_url(url: str) -> tuple[str, str]:
         # Still queued in _gnews_ex: never let it run (and call Google) late.
         fut.cancel()
         log.debug("gnewsdecoder timeout em %s", url)
-        DECODER_BREAKER.record("failed")
+        DECODER_BREAKER.record("transport")
         raise GNewsTransient("timeout") from None
     except Exception as e:  # noqa: BLE001
         log.debug("gnewsdecoder falhou em %s: %s", url, e)
-        DECODER_BREAKER.record("failed")
+        DECODER_BREAKER.record("transport")
         raise GNewsTransient(f"{type(e).__name__}: {e}") from None
     # googlenewsdecoder <=0.1.7 reports `status`; 0.2.x renamed it `success`.
     # Accept both so a version bump can never zero the resolve stage again.
@@ -273,9 +273,9 @@ def _resolve_google_news_url(url: str) -> tuple[str, str]:
         return real, urlparse(real).netloc.lower()
     outcome = classify_failure(res)
     msg = str(res.get("message", "")) if isinstance(res, dict) else ""
-    DECODER_BREAKER.record("failed" if outcome == "transport" else outcome, msg)
+    DECODER_BREAKER.record(outcome, msg)
     if outcome in ("throttled", "sorry"):
-        # Google said "too many requests" / "sorry": not this wrapper's fault.
+        # Google refused the client (429 / 403 / 503 / sorry): not this wrapper's fault.
         raise GNewsDeferred(outcome)
     if outcome == "transport":
         raise GNewsTransient(msg[:200])

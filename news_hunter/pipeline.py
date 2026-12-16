@@ -1510,11 +1510,13 @@ def run_search(
         _gnews_now = time.time()
         gstate = gnews_guard.load(readonly=allowlist_run)
         _held = gstate.held_reason(_gnews_now)
+        _decode_budget = gstate.decode_budget()    # paced (gnews_guard.PACE_FLOOR)
         DECODER_BREAKER.reset(held_reason=_held)
         if _held:
             (log.warning if allowlist_run else log.error)(
                 "GNEWS-BLOCKED: Google News decoder %s; wrappers are carried over", _held)
         n_gnews_cache = 0
+        n_gnews_undecodable = 0   # Google said "cannot decode" earlier: not re-sent (UNDECODABLE_TTL_S)
         n_gnews_submitted = 0
         n_gnews_deferred = 0
         n_pending_in = 0
@@ -1569,12 +1571,16 @@ def run_search(
 
         def _route_gnews(it: RawItem, matched: list[str]) -> None:
             """Cache hit -> enrich now; held / tripped / budget spent -> carry over; else decode."""
-            nonlocal n_gnews_cache, n_gnews_submitted
+            nonlocal n_gnews_cache, n_gnews_submitted, n_gnews_undecodable
             hit = gstate.lookup(it.url)
             if hit is not None:
                 n_gnews_cache += 1
                 gstate.drop_pending(wrapper_key(it.url))
                 _to_enrich(it, matched, hit[0], hit[1])
+                return
+            if gstate.is_undecodable(it.url, _gnews_now):
+                n_gnews_undecodable += 1
+                gstate.drop_pending(wrapper_key(it.url))
                 return
             # Fase 2a: resolucao separada (max 6 paralelas → sem rate-limit).
             # Cap PROPRIO — ver _resolve_count acima.
@@ -1582,7 +1588,7 @@ def run_search(
             if _cnt >= _RESOLVE_CAP:
                 return
             _resolve_count[it.source_domain] = _cnt + 1
-            if not DECODER_BREAKER.allow() or n_gnews_submitted >= gnews_guard.DECODES_PER_SCAN:
+            if not DECODER_BREAKER.allow() or n_gnews_submitted >= _decode_budget:
                 _defer(it, matched)
                 return
             n_gnews_submitted += 1
@@ -1744,8 +1750,9 @@ def run_search(
                 n_completed += 1
                 if resolved_url.startswith("https://news.google.com/"):
                     # Google's answer: it cannot be decoded. A failure, off the
-                    # carry-over (re-collected next scan if still in the feed).
+                    # carry-over, and not re-sent while it stays in the feed.
                     gstate.drop_pending(wrapper_key(it.url))
+                    gstate.mark_undecodable(it.url, time.time())
                     continue
                 n_decoded += 1
                 gstate.remember(it.url, resolved_url, resolved_domain, time.time())
@@ -1790,21 +1797,30 @@ def run_search(
             elif _held:
                 gnews_blocked = {"state": "held", "reason": _held, "until": gstate.blocked_until()}
             elif DECODER_BREAKER.ok > 0 and DECODER_BREAKER.throttled == 0:
-                # Only a clean scan (answers, not one 429) lifts a lapsed hold and
-                # its strikes: a 1-in-4 success under throttling must not.
+                # Only a scan with decodes and not one throttled answer lifts a
+                # lapsed hold and its strikes: 1-in-4 under throttling must not.
                 gstate.clear_block()
+            _next_budget = _decode_budget
+            if not allowlist_run:      # its state is read-only: nothing to re-pace
+                _next_budget = gstate.update_pace(
+                    budget=_decode_budget, tripped=bool(_trip_reason),
+                    throttled=DECODER_BREAKER.throttled > 0, clean=DECODER_BREAKER.clean(),
+                    spent=n_gnews_submitted >= _decode_budget,
+                )
             _saved = gnews_guard.save(gstate, _gnews_end)
             gnews_counts = {
                 "cache_hit": n_gnews_cache, "submitted": n_gnews_submitted,
                 "completed": n_completed, "deferred": n_gnews_deferred,
                 "pending_in": n_pending_in, "pending_expired": n_pending_expired,
-                "throttled": DECODER_BREAKER.throttled,
+                "throttled": DECODER_BREAKER.throttled, "transport": DECODER_BREAKER.transport,
+                "undecodable": n_gnews_undecodable, "budget": _decode_budget, "next_budget": _next_budget,
             }
             log.info(
-                "gnews guard: cache_hit=%d submitted=%d completed=%d decoded=%d deferred=%d (429=%d) "
-                "pending_in=%d pending_expired=%d | state %s",
-                n_gnews_cache, n_gnews_submitted, n_completed, n_decoded, n_gnews_deferred,
-                DECODER_BREAKER.throttled, n_pending_in, n_pending_expired,
+                "gnews guard: cache_hit=%d undecodable=%d budget=%d submitted=%d completed=%d decoded=%d "
+                "deferred=%d (throttled=%d transport=%d) pending_in=%d pending_expired=%d next_budget=%d | state %s",
+                n_gnews_cache, n_gnews_undecodable, _decode_budget, n_gnews_submitted, n_completed, n_decoded,
+                n_gnews_deferred, DECODER_BREAKER.throttled, DECODER_BREAKER.transport, n_pending_in,
+                n_pending_expired, _next_budget,
                 ", ".join(f"{k}={v}" for k, v in _saved.items()),
             )
             log.info(

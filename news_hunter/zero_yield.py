@@ -31,7 +31,11 @@ Rolling judgement (full scans only, gnews_guard.ROLLING_WINDOW_S = 30 min):
 with a warm resolved-link cache a scan completes few decodes, under
 gnews_resolve's minimum sample, so a broken decoder would never be judged; a
 stage below its minimum is judged on `rolling_ok`/`rolling_total` (the last
-30 min of scans) when present. The expired COUNT is judged on the larger of the
+30 min of scans) when present, and, still below it, trips when not one of
+`zero_floor` (5) attempts succeeded: 1 new link per scan goes red at the 5th
+scan. Google's "cannot decode" answers are not re-sent for 6 h
+(gnews_guard.UNDECODABLE_TTL_S), so a few bad links that stay in the feed count
+once, not once per scan, and cannot fill the floor on a quiet night. The expired COUNT is judged on the larger of the
 scan's `count` and `rolling_count`, so a slow leak (5 an hour...) adds up while
 one burst keeps the job red for at most the window (a recovered decoder too:
 its first small scans are judged with the bad ones before them).
@@ -64,10 +68,11 @@ class StageRule:
     name: str
     min_total: int      # below this many attempts the ratio is not judged
     min_ratio: float    # trip when ok/total falls below this
+    zero_floor: int | None = None   # below min_total: trip on ok == 0 from this many attempts
 
 
 RULES: tuple[StageRule, ...] = (
-    StageRule("gnews_resolve", min_total=20, min_ratio=0.5),
+    StageRule("gnews_resolve", min_total=20, min_ratio=0.5, zero_floor=5),
     StageRule("registered_feeds", min_total=20, min_ratio=0.5),
     StageRule("gnews_queries", min_total=20, min_ratio=0.25),
     # Allowlist runs only (counters absent otherwise, see the module docstring).
@@ -109,9 +114,13 @@ def violations(stage_stats: dict[str, dict[str, int]] | None) -> list[str]:
         total = s.get("total", 0)
         ok = s.get("ok", 0)
         where = ""
-        if total < rule.min_total and s.get("rolling_total", 0) >= rule.min_total:
+        if total < rule.min_total and "rolling_total" in s:
             ok, total, where = s.get("rolling_ok", 0), s["rolling_total"], " over the last 30 min"
         if total < rule.min_total:
+            # A small sample: its ratio says little, but not one success out of
+            # zero_floor attempts does (a broken decoder behind a warm cache).
+            if rule.zero_floor is not None and total >= rule.zero_floor and ok == 0:
+                out.append(f"{rule.name} ok=0/{total}{where}: not one success in {rule.zero_floor}+ attempts")
             continue
         ratio = ok / total
         if ratio < rule.min_ratio:
