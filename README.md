@@ -213,7 +213,7 @@ pipeline forever. Nothing was wrong with the fetch: `diagnose_snippet` pulls 357
 chars from that same domain on the runner without trouble. The collector simply
 never offered those rows again.
 
-**`backfill_snippets` (daily, `scripts/backfill_snippets.py`)** asks the
+**`backfill_snippets` (daily at 03:20 UTC, dispatched by the SectorData VM scheduler since 2026-12-16; `scripts/backfill_snippets.py`)** asks the
 *database* instead of the collector: rows with an empty snippet, fetch the body,
 write it back. It is the repair pass. It writes with an `UPDATE` keyed on `url`
 and touches **only** `snippet` — never an upsert — so a row keeps its date, its
