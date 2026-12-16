@@ -124,10 +124,14 @@ def _isolate_translate_backends(monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolated_gnews_guard(tmp_path, monkeypatch):
     """The Google News guard's state file lives in the user's cache dir, and its
-    breaker is process-global: every test gets its own dir and a closed breaker."""
+    breaker is process-global: every test gets its own dir and a closed breaker.
+    The persistent mode unless a test asks otherwise: on a GitHub-hosted runner
+    RUNNER_ENVIRONMENT would switch every scan to the ephemeral mode."""
     from news_hunter import gnews_guard
 
     monkeypatch.setenv("NEWS_HUNTER_STATE_DIR", str(tmp_path / "gnews-state"))
+    monkeypatch.delenv(gnews_guard.MODE_ENV, raising=False)
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     gnews_guard.DECODER_BREAKER.reset()
     yield
     gnews_guard.DECODER_BREAKER.reset()

@@ -1327,3 +1327,70 @@ def test_history_from_two_writers_merges_and_prunes():
     gnews_guard.save(c, now + 31 * 60)
     assert len(_state()["history"]) == 1
 
+
+
+# -- ephemeral mode: GitHub-hosted runners again (2026-12-16) ---------------------------------
+
+@pytest.mark.parametrize("env, runner, want", [
+    (None, "github-hosted", "ephemeral"),
+    (None, "self-hosted", "persistent"),
+    (None, None, "persistent"),
+    ("ephemeral", "self-hosted", "ephemeral"),
+    ("persistent", "github-hosted", "persistent"),
+    (" Ephemeral ", None, "ephemeral"),
+    ("nonsense", "github-hosted", "ephemeral"),       # ignored: the runner decides
+    ("nonsense", None, "persistent"),
+])
+def test_the_guard_mode(monkeypatch, env, runner, want):
+    for k, v in ((gnews_guard.MODE_ENV, env), ("RUNNER_ENVIRONMENT", runner)):
+        if v is None:
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, v)
+    assert gnews_guard.mode() == want
+
+
+def test_an_ephemeral_run_is_unpaced_and_writes_nothing(monkeypatch):
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: _spread_doms(240, doms=12), dec, enriched)   # 20 a domain: the per-domain cap
+    res = _run()
+    assert len(dec.calls) == 240 > gnews_guard.DECODES_PER_SCAN > gnews_guard.PACE_FLOOR
+    g = res["gnews_guard"]
+    assert g["budget"] == gnews_guard.UNPACED_BUDGET and g["next_budget"] == gnews_guard.UNPACED_BUDGET
+    assert (g["deferred"], res["gnews_blocked"]) == (0, None) and service._zero_yield_exit(res) == 0
+    assert not os.path.exists(os.path.join(gnews_guard.state_dir(), gnews_guard.STATE_FILE))
+
+
+def test_an_ephemeral_run_ignores_a_hold_and_a_queue_on_disk(monkeypatch):
+    doc = {"version": 1, "resolved": {}, "pending": {}, "pace": {"budget": 30},
+           "block": {"until": time.time() + 3600, "strikes": 5, "reason": "sorry", "since": 1.0}}
+    _write_state(doc)
+    _seed_pending(5)
+    before = open(os.path.join(gnews_guard.state_dir(), gnews_guard.STATE_FILE), encoding="utf-8").read()
+    monkeypatch.setenv(gnews_guard.MODE_ENV, "ephemeral")
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: _spread_doms(60, doms=4), dec, enriched)
+    res = _run()
+    assert len(dec.calls) == 60 and res["gnews_blocked"] is None and res["gnews_guard"]["pending_in"] == 0
+    assert open(os.path.join(gnews_guard.state_dir(), gnews_guard.STATE_FILE), encoding="utf-8").read() == before
+
+
+def test_an_ephemeral_trip_skips_the_rest_of_this_run_only(monkeypatch, capsys):
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    monkeypatch.setattr(pipeline, "RESOLVE_WORKERS", 1)
+    dec, enriched = _Script(["429"] * 5), []
+    _stubs(monkeypatch, lambda: _spread_doms(40), dec, enriched)
+    res = _run()
+    assert len(dec.calls) == gnews_guard.THROTTLE_RUN, "the per-run breaker still trips"
+    assert res["gnews_blocked"] == {"state": "tripped", "until": None,
+                                    "reason": res["gnews_blocked"]["reason"]}
+    assert service._zero_yield_exit(res) == service.GNEWS_BLOCKED_EXIT
+    out = capsys.readouterr().out
+    assert "::error title=Google News decoder blocked::tripped: 5 consecutive throttled" in out
+    assert "(this run only: no hold on an ephemeral runner)" in out
+    assert not os.path.exists(os.path.join(gnews_guard.state_dir(), gnews_guard.STATE_FILE))
+    gnews_guard.DECODER_BREAKER.reset()
+    dec.calls.clear()
+    res = _run()                                      # the next run: a fresh runner, nothing held
+    assert len(dec.calls) == 40 and res["gnews_blocked"] is None

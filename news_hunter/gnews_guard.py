@@ -41,9 +41,20 @@ Three parts, all in this module:
 
 The state file is written atomically (temp file + os.replace, 0600) under an
 exclusive flock, merged with what is on disk at save time (another job may
-have written since this one loaded it). No state dir (unwritable HOME, a
-GitHub-hosted runner) = the guard still works in memory for the scan; nothing
-carries over.
+have written since this one loaded it). No state dir (unwritable HOME) = the
+guard still works in memory for the scan; nothing carries over.
+
+EPHEMERAL MODE (mode(); NEWS_HUNTER_GNEWS_GUARD=ephemeral, the default on a
+GitHub-hosted runner, RUNNER_ENVIRONMENT=github-hosted): the scanner went back
+to GitHub-hosted runners on 2026-12-16 (a fresh VM and a fresh IP per run, as
+before the A1). The state, the hold and the pacing are about ONE static IP
+across scans, so on a fresh IP they only cost throughput: a persisted hold
+would idle a healthy new IP, the paced budget (30 on a fresh state) would cap
+a run that decoded ~300 wrappers before. So nothing is read or written, no
+budget caps the run (UNPACED_BUDGET; the per-domain cap and the resolve
+deadline of pipeline.run_search bound it, as before the guard), no hold is
+kept; this run's breaker still trips on Google's 429s / `sorry` and skips the
+rest of THIS run's wrappers (exit 4), the next run starts clean.
 """
 from __future__ import annotations
 
@@ -104,6 +115,12 @@ ROLLING_WINDOW_S = 30 * 60
 #: hard-blocked after ~450 decodes in ~5 min (~1,000 in the 30 min before), a
 #: residential IP throttled after ~300 in 3 min.
 DECODES_PER_SCAN = 100
+#: The decode budget of an ephemeral run (mode()): no pacing, no per-scan cap.
+UNPACED_BUDGET = 1_000_000
+#: NEWS_HUNTER_GNEWS_GUARD values; unset = ephemeral on a GitHub-hosted runner
+#: (RUNNER_ENVIRONMENT=github-hosted), persistent anywhere else.
+MODE_ENV = "NEWS_HUNTER_GNEWS_GUARD"
+MODES = ("persistent", "ephemeral")
 #: Pacing (additive increase, multiplicative decrease), persisted as `pace`.
 #: The budget restarts at PACE_FLOOR after a trip (and on a state without a
 #: pace), grows by PACE_STEP after each clean scan (decodes, no throttled answer,
@@ -471,6 +488,19 @@ def _read(path: str) -> dict:
     return _sanitize(data, path)
 
 
+def mode() -> str:
+    """persistent | ephemeral: NEWS_HUNTER_GNEWS_GUARD, else from RUNNER_ENVIRONMENT.
+
+    An unknown value is logged and read as unset (the runner decides).
+    """
+    raw = os.environ.get(MODE_ENV, "").strip().lower()
+    if raw in MODES:
+        return raw
+    if raw:
+        log.warning("%s=%r is not one of %s: ignored", MODE_ENV, raw, "/".join(MODES))
+    return "ephemeral" if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" else "persistent"
+
+
 @dataclass
 class GNewsState:
     directory: str | None
@@ -488,6 +518,7 @@ class GNewsState:
     new_history: list[list[float]] = field(default_factory=list)
     new_pace: dict | None = None
     new_undecodable: dict[str, float] = field(default_factory=dict)
+    ephemeral: bool = False                                   # mode(): nothing persisted, unpaced
 
     # -- pacing --------------------------------------------------------------
     def pace_budget(self) -> int:
@@ -497,6 +528,8 @@ class GNewsState:
 
     def decode_budget(self) -> int:
         """Decoder calls this scan may start."""
+        if self.ephemeral:
+            return UNPACED_BUDGET
         b = self.pace_budget()
         if self.block:                       # a lapsed hold not yet cleared: probe gently
             b = min(b, PACE_FLOOR)
@@ -594,7 +627,14 @@ class GNewsState:
 
 
 def load(*, readonly: bool = False) -> GNewsState:
-    """The state on disk, or an empty in-memory one (directory=None) if unusable."""
+    """The state on disk, or an empty in-memory one (directory=None) if unusable.
+
+    Ephemeral mode (mode()): always the empty in-memory one, nothing read.
+    """
+    if mode() == "ephemeral":
+        log.info("gnews guard: ephemeral (%s): no state file, no pacing, no hold; "
+                 "this run's breaker only", os.environ.get(MODE_ENV) or "GitHub-hosted runner")
+        return GNewsState(directory=None, ephemeral=True)
     d = state_dir()
     try:
         if not readonly:

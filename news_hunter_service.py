@@ -76,8 +76,11 @@ def _zero_yield_exit(result: dict) -> int:
         log.error("ZERO-YIELD stage tripped: %s", msg)
     blocked = result.get("gnews_blocked")
     if blocked:
-        until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(blocked.get("until") or 0)))
-        msg = f"{blocked.get('state')}: {blocked.get('reason')} (decoder held until {until})"
+        if blocked.get("until"):
+            until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(blocked["until"])))
+            msg = f"{blocked.get('state')}: {blocked.get('reason')} (decoder held until {until})"
+        else:   # an ephemeral runner (gnews_guard.mode()) holds nothing past this run
+            msg = f"{blocked.get('state')}: {blocked.get('reason')} (this run only: no hold on an ephemeral runner)"
         log.error("GNEWS-BLOCKED Google News decoder blocked, %s", msg)
         # A workflow-command annotation: the run summary names the outage.
         # Workflow-command data escaping (%, CR, LF), or a newline in the

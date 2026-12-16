@@ -1800,6 +1800,11 @@ def run_search(
             if allowlist_run:
                 if _trip_reason or _held:
                     log.warning("gnews guard (allowlist run, not judged here): %s", _trip_reason or _held)
+            elif _trip_reason and gstate.ephemeral:
+                # Nothing is held: the next run is a fresh runner with a fresh IP.
+                gnews_blocked = {"state": "tripped", "reason": _trip_reason, "until": None}
+                log.error("GNEWS-BLOCKED: decoder breaker tripped (%s); this run's remaining wrappers were "
+                          "skipped (ephemeral runner: no hold)", _trip_reason)
             elif _trip_reason:
                 _blk = gstate.trip(_trip_reason, _gnews_end)
                 gnews_blocked = {"state": "tripped", "reason": _blk["reason"], "until": _blk["until"],
@@ -1815,7 +1820,7 @@ def run_search(
                 # lapsed hold and its strikes: 1-in-4 under throttling must not.
                 gstate.clear_block()
             _next_budget = _decode_budget
-            if not allowlist_run:      # its state is read-only: nothing to re-pace
+            if not allowlist_run and not gstate.ephemeral:   # read-only / unpaced: nothing to re-pace
                 _next_budget = gstate.update_pace(
                     budget=_decode_budget, tripped=bool(_trip_reason),
                     throttled=DECODER_BREAKER.throttled > 0, clean=DECODER_BREAKER.clean(),
@@ -1831,13 +1836,14 @@ def run_search(
                 "cannot_decode": len(cannot_decode), "cannot_decode_kept": n_gnews_cannot_decode_kept,
             }
             log.info(
-                "gnews guard: cache_hit=%d undecodable=%d budget=%d submitted=%d completed=%d decoded=%d "
+                "gnews guard: cache_hit=%d undecodable=%d budget=%s submitted=%d completed=%d decoded=%d "
                 "cannot_decode=%d (kept=%d: no decode in 30 min) deferred=%d (throttled=%d transport=%d) "
-                "pending_in=%d pending_expired=%d next_budget=%d | state %s",
-                n_gnews_cache, n_gnews_undecodable, _decode_budget, n_gnews_submitted, n_completed, n_decoded,
+                "pending_in=%d pending_expired=%d next_budget=%s | state %s",
+                n_gnews_cache, n_gnews_undecodable, "unpaced" if gstate.ephemeral else _decode_budget,
+                n_gnews_submitted, n_completed, n_decoded,
                 len(cannot_decode), n_gnews_cannot_decode_kept,
                 n_gnews_deferred, DECODER_BREAKER.throttled, DECODER_BREAKER.transport, n_pending_in,
-                n_pending_expired, _next_budget,
+                n_pending_expired, "unpaced" if gstate.ephemeral else _next_budget,
                 ", ".join(f"{k}={v}" for k, v in _saved.items()),
             )
             log.info(
