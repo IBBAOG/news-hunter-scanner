@@ -5,6 +5,9 @@ on:
   # Nao ha cron interno — GHA schedule e não-confiavel em intervalos curtos.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: scanner
   cancel-in-progress: true
@@ -18,9 +21,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # The scanner's own venv on the A1 (python3.12, rebuilt only when
-      # requirements.txt changes), TZ=UTC and the BE session cache path:
-      # .github/actions/scanner-venv.
       - uses: ./.github/actions/scanner-venv
 
       - run: python news_hunter_service.py --once

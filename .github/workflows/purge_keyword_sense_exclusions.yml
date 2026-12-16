@@ -57,14 +57,15 @@ jobs:
     # and by --refetch-cap 300 (300 x ~18 s = 90 min). 100 min covers the plan,
     # the install, the upload and the apply.
     timeout-minutes: 100
+    # Long maintenance: one at a time across the repo (.github/actions/scanner-venv).
+    concurrency:
+      group: scanner-maintenance
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      # The scanner's own venv on the A1 (python3.12, rebuilt only when
-      # requirements.txt changes), TZ=UTC and the BE session cache path:
-      # .github/actions/scanner-venv.
       - uses: ./.github/actions/scanner-venv
 
       - name: Plan (no database writes)

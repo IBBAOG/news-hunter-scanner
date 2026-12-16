@@ -52,18 +52,22 @@ on:
         required: false
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   diagnose:
     runs-on: [self-hosted, linux, scanner]
     timeout-minutes: 20
+    # Long maintenance: one at a time across the repo (.github/actions/scanner-venv).
+    concurrency:
+      group: scanner-maintenance
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      # The scanner's own venv on the A1 (python3.12, rebuilt only when
-      # requirements.txt changes), TZ=UTC and the BE session cache path:
-      # .github/actions/scanner-venv.
       - uses: ./.github/actions/scanner-venv
 
       # Inputs travel through the environment, never inlined into the command

@@ -19,6 +19,9 @@ on:
         required: false
         default: '20'
 
+permissions:
+  contents: read
+
 jobs:
   diagnose:
     runs-on: [self-hosted, linux, scanner]
@@ -28,9 +31,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # The scanner's own venv on the A1 (python3.12, rebuilt only when
-      # requirements.txt changes), TZ=UTC and the BE session cache path:
-      # .github/actions/scanner-venv.
       - uses: ./.github/actions/scanner-venv
 
       # Inputs travel through the environment, never inlined into the command

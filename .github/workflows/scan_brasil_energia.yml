@@ -51,9 +51,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # The scanner's own venv on the A1 (python3.12, rebuilt only when
-      # requirements.txt changes), TZ=UTC and the BE session cache path:
-      # .github/actions/scanner-venv.
       - uses: ./.github/actions/scanner-venv
 
       - name: Scan Brasil Energia
