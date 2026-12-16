@@ -19,9 +19,9 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import news_hunter_service  # noqa: E402
-from news_hunter import enrich, fetcher, pipeline, store, supabase_sync  # noqa: E402
+from news_hunter import gnews_guard, enrich, fetcher, pipeline, store, supabase_sync  # noqa: E402
 from news_hunter.fetcher import RawItem  # noqa: E402
-from news_hunter.zero_yield import RULES, new_stage_stats, violations  # noqa: E402
+from news_hunter.zero_yield import COUNT_RULES, RULES, new_stage_stats, violations  # noqa: E402
 
 _NOW = datetime.now(timezone.utc)
 
@@ -30,7 +30,7 @@ _NOW = datetime.now(timezone.utc)
 # 1. violations()
 # ---------------------------------------------------------------------------
 def test_new_stage_stats_covers_every_rule():
-    assert set(new_stage_stats()) == {r.name for r in RULES}
+    assert set(new_stage_stats()) == {r.name for r in RULES} | {r.name for r in COUNT_RULES}
 
 
 def test_healthy_scan_has_no_violation():
@@ -51,10 +51,16 @@ def test_the_incident_trips_gnews_resolve():
     assert msgs[0].startswith("gnews_resolve ok=0/400 (0%)")
 
 
-def test_small_sample_is_not_judged():
-    # 19 wrappers all failing is a quiet scan, not a broken stage.
-    assert violations({"gnews_resolve": {"ok": 0, "total": 19}}) == []
-    assert violations({"gnews_resolve": {"ok": 0, "total": 20}}) != []
+def test_small_sample_is_not_judged_on_its_ratio():
+    # 1 of 19 decoded is a quiet scan, not a broken stage ...
+    assert violations({"gnews_resolve": {"ok": 1, "total": 19}}) == []
+    assert violations({"gnews_resolve": {"ok": 1, "total": 20}}) != []
+    # ... but not one success in zero_floor (5) attempts is (review round 2, B2).
+    assert violations({"gnews_resolve": {"ok": 0, "total": 4}}) == []
+    msgs = violations({"gnews_resolve": {"ok": 0, "total": 5}})
+    assert msgs == ["gnews_resolve ok=0/5: not one success in 5+ attempts"]
+    # Rules without a floor keep the old small-sample silence.
+    assert violations({"registered_feeds": {"ok": 0, "total": 19}}) == []
 
 
 def test_ratio_boundary_is_strict():
@@ -136,6 +142,8 @@ def _scan(monkeypatch, n_wrappers: int, decode, *, collect=None, upsert=None):
         pipeline, "get_config",
         lambda: {"keywords": ["oil"], "exact_keywords": set(), "window_hours": 24},
     )
+    # The decode pacing (gnews_guard.PACE_FLOOR) is not under test here.
+    monkeypatch.setattr(gnews_guard, "PACE_FLOOR", gnews_guard.DECODES_PER_SCAN)
     # Spread across domains so the per-domain resolve cap (20) is not the limit.
     items = [
         RawItem(url=f"https://news.google.com/rss/articles/CBM{i}",
@@ -170,7 +178,7 @@ def _scan(monkeypatch, n_wrappers: int, decode, *, collect=None, upsert=None):
 
 def test_scan_with_broken_decoder_exits_nonzero(monkeypatch, caplog):
     res = _scan(monkeypatch, 40, decode=False)
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 40}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 40)
     with caplog.at_level(logging.ERROR, logger="news_hunter_service"):
         code = news_hunter_service._zero_yield_exit(res)
     assert code == news_hunter_service.ZERO_YIELD_EXIT != 0
@@ -180,7 +188,7 @@ def test_scan_with_broken_decoder_exits_nonzero(monkeypatch, caplog):
 
 def test_scan_with_working_decoder_exits_zero(monkeypatch):
     res = _scan(monkeypatch, 40, decode=True)
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 40, "total": 40}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (40, 40)
     assert news_hunter_service._zero_yield_exit(res) == 0
 
 
@@ -190,13 +198,16 @@ def test_real_resolver_with_missing_decoder_trips(monkeypatch):
     resolver hands every wrapper back undecoded."""
     monkeypatch.setattr(enrich, "gnewsdecoder", None)
     res = _scan(monkeypatch, 40, decode=None)
-    assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 40}
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 40)
     assert news_hunter_service._zero_yield_exit(res) == news_hunter_service.ZERO_YIELD_EXIT
 
 
-def test_resolve_deadline_cancelling_most_resolves_trips(monkeypatch):
-    """RESOLVE_EXTRA expiring before the decodes finish: the cancelled tail
-    counts as not decoded."""
+def test_resolve_deadline_carries_the_cancelled_tail_over(monkeypatch):
+    """RESOLVE_EXTRA expiring before the decodes finish. Until 2026-12-16 the
+    cancelled tail counted as not decoded and tripped this guard; since the
+    Google News guard (news_hunter/gnews_guard.py) it is CARRIED OVER to the
+    next scan, which submits it first: the ratio is decoded / completed
+    attempts, and a tail that never drains trips gnews_pending_expired."""
     monkeypatch.setattr(pipeline, "RESOLVE_EXTRA", 0.2)
 
     def _slow(url):
@@ -205,8 +216,9 @@ def test_resolve_deadline_cancelling_most_resolves_trips(monkeypatch):
 
     res = _scan(monkeypatch, 40, decode=_slow)
     s = res["stage_stats"]["gnews_resolve"]
-    assert s["total"] == 40 and s["ok"] < 20
-    assert news_hunter_service._zero_yield_exit(res) == news_hunter_service.ZERO_YIELD_EXIT
+    assert s["total"] == s["ok"] < 40, s                 # only the completed ones are judged
+    assert res["gnews_guard"]["deferred"] == 40 - s["total"]
+    assert news_hunter_service._zero_yield_exit(res) == 0
 
 
 def test_collect_crash_exits_fatal(monkeypatch, caplog):

@@ -26,6 +26,7 @@ import requests
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from news_hunter import brasilenergia_auth as be  # noqa: E402
+from news_hunter.private_file import atomic_private_write  # noqa: E402
 
 LOGIN_HTML = (
     '<form method="post"><input type="hidden" name="__RequestVerificationToken" '
@@ -120,16 +121,22 @@ def test_cookie_jar_yields_cookie_objects_for_both_clients(monkeypatch, client, 
 def test_cache_file_is_0600_and_dedicated_dir_0700(tmp_path, monkeypatch):
     target = tmp_path / "cache" / "be_session.json"
     monkeypatch.setenv(be.SESSION_CACHE_ENV, str(target))
-    be._atomic_private_write(target, "{}")
+    target.parent.mkdir(mode=0o755)
+    atomic_private_write(target, "{}", private_parent=be._dedicated_cache_dir())
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
-    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700, "a dedicated dir is made 0700"
+    monkeypatch.delenv(be.SESSION_CACHE_ENV)
+    shared = tmp_path / "repo"
+    shared.mkdir(mode=0o755)
+    atomic_private_write(shared / "be_session.json", "{}", private_parent=be._dedicated_cache_dir())
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755, "a shared parent is never chmod'ed"
 
 
 def test_atomic_write_replaces_and_leaves_no_tmp(tmp_path, monkeypatch):
     target = tmp_path / "be_session.json"
     monkeypatch.setenv(be.SESSION_CACHE_ENV, str(target))
-    be._atomic_private_write(target, '{"v": 1}')
-    be._atomic_private_write(target, '{"v": 2}')
+    atomic_private_write(target, '{"v": 1}')
+    atomic_private_write(target, '{"v": 2}')
     assert json.loads(target.read_text(encoding="utf-8")) == {"v": 2}
     assert [p.name for p in tmp_path.iterdir()] == ["be_session.json"]
 

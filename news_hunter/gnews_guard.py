@@ -11,7 +11,11 @@ every decode answered 429 (the decoder's fallback page still worked), and at
 Three parts, all in this module:
 
 * DECODER_BREAKER (process-wide): counts the decoder's final answers. A run of
-  THROTTLE_RUN 429s, or a single `sorry` redirect, opens it; an open breaker
+  THROTTLE_RUN throttled answers (429, or a 403 / 503 from Google: a block
+  does not always say 429), a high throttled share, or a single `sorry`
+  redirect opens it mid-scan; at the end of a scan without a single decode it
+  also opens on ALL_THROTTLED_MIN throttled answers, or on NO_ANSWER_TRIP
+  calls Google never answered (timeouts, transport errors). An open breaker
   makes `_resolve_google_news_url` raise GNewsDeferred without touching Google,
   so the rest of the scan's wrappers are deferred instead of hammering a
   blocked IP.
@@ -20,9 +24,16 @@ Three parts, all in this module:
   url (each wrapper is decoded ONCE, pruned after 72 h); `pending` keeps the
   wrappers deferred by the breaker, the hold, the per-scan budget or the
   resolve deadline, with what the pipeline needs to finish them on the next
-  scan, which submits them first; `block` holds the decoder after a trip
+  scan, which submits them first (expired ones -- older than PENDING_TTL_S or
+  out of the window -- are dropped AND counted there, zero_yield's
+  gnews_pending_expired); `block` holds the decoder after a trip
   (BLOCK_BASE_MIN, doubled per consecutive tripped scan up to BLOCK_MAX_MIN),
-  so the next scans do not each send their first burst into a blocked IP.
+  so the next scans do not each send their first burst into a blocked IP;
+  `pace` paces the decodes (AIMD, PACE_FLOOR..DECODES_PER_SCAN per scan, see
+  the constants) so a lifted hold or a long queue is drained gently;
+  `undecodable` remembers for UNDECODABLE_TTL_S the wrappers Google itself
+  answered it cannot decode, so they are not re-sent every scan while they
+  stay in the feed.
 * the scan result carries `gnews_blocked` while the breaker tripped or the
   hold is on; news_hunter_service turns it into GNEWS_BLOCKED_EXIT (4) and a
   `::error title=Google News decoder blocked::` annotation: the run is red
@@ -39,12 +50,15 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from urllib.parse import urlparse
+
+from .private_file import atomic_private_write
 
 try:  # POSIX only; the tests also run on Windows, where the lock is a no-op.
     import fcntl
@@ -57,11 +71,19 @@ STATE_FILE = "gnews_state.json"
 LOCK_FILE = "gnews_state.lock"
 STATE_VERSION = 1
 
-#: Consecutive throttled decoder answers (429) that open the breaker.
+#: Consecutive throttled decoder answers (429 / 403 / 503) that open the breaker.
 THROTTLE_RUN = 5
-#: ... or, interleaved with successes, this many 429s that are at least half of
-#: the answers (1 OK in 4 never builds a run of 5, yet it is throttling).
+#: ... or, interleaved with successes, this many throttled answers that are at
+#: least half of the answers (1 OK in 4 never builds a run of 5, yet it is
+#: throttling).
 THROTTLE_SHARE_MIN = 8
+#: End of a scan without a single decode: every answer throttled trips from
+#: this many answers (one stray 429 on a quiet scan is not a block) ...
+ALL_THROTTLED_MIN = 2
+#: ... and this many calls without any answer from Google (timeouts, transport
+#: errors, throttled; no decode and no real "cannot decode" answer) trip too: a
+#: block shaped as timeouts would otherwise be retried at full budget forever.
+NO_ANSWER_TRIP = 5
 #: Hold after the first tripped scan; doubled per consecutive tripped scan.
 BLOCK_BASE_MIN = 15
 BLOCK_MAX_MIN = 120
@@ -69,15 +91,52 @@ BLOCK_MAX_MIN = 120
 RESOLVED_TTL_S = 72 * 3600
 #: A pending wrapper older than this is dropped (and counted): its story left the window.
 PENDING_TTL_S = 24 * 3600
-#: Decoder calls a single scan may start. A steady scan needs far fewer once
-#: the cache is warm (only new wrappers); this bounds the burst after a cold
-#: start or a lifted hold. Measured 2026-12-16: the A1 was hard-blocked after
-#: ~450 decodes in ~5 min, a residential IP throttled after ~300 in 3 min.
+#: Per-request timeout of the keep-alive shim (the library passes none, so a
+#: hung socket used to pin a decoder thread for good).
+HTTP_TIMEOUT_S = 6.0
+#: Window of the rolling judgement (zero_yield): with a warm cache a scan
+#: completes few decodes, under the rules' minimum sample, so the last
+#: ROLLING_WINDOW_S of scans are judged together (6 scans at the 5-min cadence).
+ROLLING_WINDOW_S = 30 * 60
+#: Decoder calls a single scan may start, at most. A steady scan needs far fewer
+#: once the cache is warm (only new wrappers). Measured 2026-12-16: the A1 was
+#: hard-blocked after ~450 decodes in ~5 min (~1,000 in the 30 min before), a
+#: residential IP throttled after ~300 in 3 min.
 DECODES_PER_SCAN = 100
+#: Pacing (additive increase, multiplicative decrease), persisted as `pace`.
+#: The budget restarts at PACE_FLOOR after a trip (and on a state without a
+#: pace), grows by PACE_STEP after each clean scan (decodes, no throttled answer,
+#: no transport error) that spent its whole budget, halves (not below the floor)
+#: after a scan with any throttled answer, and is capped at PACE_DRAIN_CEILING
+#: while more than PACE_QUEUE_LARGE wrappers are queued, and at the floor while
+#: a lapsed hold is not yet cleared.
+#: Why these numbers: new wrappers arrive at 0-10 per scan once the queue holds
+#: the feed (13:45-14:10 UTC 2026-12-16, held scans: deferred - pending_in),
+#: so the floor (30 per 5 min = 360 an hour, 1/15 of the A1's block rate) still
+#: drains a backlog by ~20+ per scan. 60 per scan while draining is <= 360 per
+#: 30 min, a third of the ~1,000 the A1 decoded in the 30 min before its block,
+#: and drains the 580-wrapper queue of 2026-12-16 in ~1 h of clean scans
+#: (30, 40, 50, 60, 60, ...). The ceiling of 100 only matters for a small queue
+#: (<= PACE_QUEUE_LARGE) plus the in-flow, i.e. a short burst.
+PACE_FLOOR = 30
+PACE_STEP = 10
+PACE_QUEUE_LARGE = 100
+PACE_DRAIN_CEILING = 60
+#: A wrapper Google answered it cannot decode is not sent again for this long
+#: (it may stay in the feed for its whole 24 h window): one attempt per link,
+#: not one per scan, which also keeps a few bad links from filling the rolling
+#: judgement with failures on a quiet night. Short enough that links failed by
+#: a broken decoder are retried within the window once it is fixed.
+UNDECODABLE_TTL_S = 6 * 3600
 
 
 class GNewsDeferred(Exception):
     """A wrapper not decoded on purpose (decoder held or throttled): retry next scan."""
+
+
+class GNewsTransient(Exception):
+    """A decode attempt lost to a timeout or a transport error, not to Google's answer:
+    a completed FAILED attempt (counted in the ratio) whose wrapper stays queued."""
 
 
 def wrapper_key(url: str) -> str:
@@ -102,6 +161,8 @@ class DecoderBreaker:
         with self._lock:
             self.consecutive = 0
             self.throttled = 0
+            self.transport = 0        # no answer: timeout, connection error, other 5xx
+            self.failed = 0           # Google's answer: this wrapper cannot be decoded
             self.ok = 0
             self.held = held_reason is not None
             self.reason = held_reason
@@ -113,11 +174,17 @@ class DecoderBreaker:
             return not (self.held or self.tripped)
 
     def record(self, outcome: str, detail: str = "") -> None:
-        """outcome: ok | throttled | sorry | failed (any other failure)."""
+        """outcome: ok | throttled | sorry | transport | failed (classify_failure)."""
         with self._lock:
             if outcome == "ok":
                 self.ok += 1
                 self.consecutive = 0
+                return
+            if outcome == "transport":
+                self.transport += 1
+                return
+            if outcome == "failed":
+                self.failed += 1
                 return
             if outcome == "sorry":
                 self.throttled += 1
@@ -127,19 +194,34 @@ class DecoderBreaker:
                 self.throttled += 1
                 self.consecutive += 1
                 if self.consecutive >= THROTTLE_RUN:
-                    self._trip(f"{self.consecutive} consecutive HTTP 429 from Google ({detail[:120]})")
+                    self._trip(f"{self.consecutive} consecutive throttled answers (429/403/503) from Google "
+                               f"({detail[:120]})")
                 elif self.throttled >= THROTTLE_SHARE_MIN and self.throttled >= self.ok:
-                    self._trip(f"{self.throttled} HTTP 429 against {self.ok} decodes ({detail[:120]})")
+                    self._trip(f"{self.throttled} throttled answers (429/403/503) against {self.ok} decodes "
+                               f"({detail[:120]})")
+
+    def clean(self) -> bool:
+        """Decodes, and not one throttled answer or transport error."""
+        with self._lock:
+            return self.ok > 0 and self.throttled == 0 and self.transport == 0
 
     def verdict(self) -> str | None:
-        """The scan's block reason, or None. Tripped mid-scan, or -- too few
-        answers to trip on the way -- every answer of the scan was a 429."""
+        """The scan's block reason, or None. Tripped mid-scan; or -- too few
+        answers to trip on the way -- a scan without a single decode whose
+        answers were all throttled (ALL_THROTTLED_MIN+), or whose calls Google
+        never answered at all (NO_ANSWER_TRIP+: timeouts, transport errors)."""
         with self._lock:
             if self.tripped:
                 return self.reason
-            if self.throttled > 0 and self.ok == 0:
+            if self.ok == 0 and self.throttled >= ALL_THROTTLED_MIN:
                 self.tripped = True
-                self.reason = f"all {self.throttled} decoder answers were HTTP 429"
+                self.reason = f"all {self.throttled} decoder answers were throttled (429/403/503)"
+                return self.reason
+            no_answer = self.transport + self.throttled
+            if self.ok == 0 and self.failed == 0 and no_answer >= NO_ANSWER_TRIP:
+                self.tripped = True
+                self.reason = (f"no answer from Google in {no_answer} decoder calls "
+                               f"({self.transport} timeouts / transport errors, {self.throttled} throttled)")
                 return self.reason
             return None
 
@@ -153,17 +235,76 @@ class DecoderBreaker:
 DECODER_BREAKER = DecoderBreaker()
 
 
+class KeepAliveRequests:
+    """Stands in for the `requests` module inside googlenewsdecoder.new_decoderv2.
+
+    The library calls module-level requests.get/post, i.e. a NEW Session (new
+    TLS context, CA bundle load, handshake) for each of its 2-3 requests per
+    decode: ~165 ms CPU per decode, measured 2026-12-16 on the A1 and a PC
+    alike, ~23-39 ms with one kept-alive Session per thread. One Session per
+    worker thread (Session is not thread-safe); cookies cleared before every
+    call so no cookie outlives the call that set it, as before; a timeout on
+    every request.
+    """
+
+    def __init__(self, requests_module, session_factory=None):
+        self._requests = requests_module
+        self.exceptions = requests_module.exceptions
+        self._factory = session_factory or requests_module.Session
+        self._tl = threading.local()
+
+    def _session(self):
+        s = getattr(self._tl, "session", None)
+        if s is None:
+            s = self._tl.session = self._factory()
+        s.cookies.clear()
+        return s
+
+    def get(self, url, **kw):
+        kw.setdefault("timeout", HTTP_TIMEOUT_S)
+        return self._session().get(url, **kw)
+
+    def post(self, url, **kw):
+        kw.setdefault("timeout", HTTP_TIMEOUT_S)
+        return self._session().post(url, **kw)
+
+    def __getattr__(self, name):      # anything else the library may reach for
+        return getattr(self._requests, name)
+
+
+def install_keepalive(decoder_module) -> bool:
+    """Swap decoder_module.requests for a KeepAliveRequests; False if it has none."""
+    real = getattr(decoder_module, "requests", None)
+    if real is None:
+        log.warning("googlenewsdecoder: %s has no `requests` to wrap; keep-alive off",
+                    getattr(decoder_module, "__name__", decoder_module))
+        return False
+    if isinstance(real, KeepAliveRequests):
+        return True
+    decoder_module.requests = KeepAliveRequests(real)
+    return True
+
+
 def classify_failure(res: object) -> str:
-    """throttled | sorry | failed, from a googlenewsdecoder failure dict.
+    """throttled | sorry | transport | failed, from a googlenewsdecoder failure dict.
 
     requests' own wording only ("429 Client Error", "Too Many Requests"): a bare
     "429" also matches an article id or a timestamp in the message.
+    `throttled` is Google refusing the CLIENT, not the link: a 429, a 403 from a
+    google.com host or a 503 (how a block can also look). `transport` is a
+    request that got no answer from Google (connection error, read timeout,
+    another 5xx). `failed` is Google's real answer about the link (no data
+    attributes, a parse error, an invalid url, 400 / 404 / 410): it cannot be
+    decoded.
     """
     msg = str(res.get("message", "")) if isinstance(res, dict) else str(res)
     if "google.com/sorry" in msg:
         return "sorry"
-    if "429 Client Error" in msg or "Too Many Requests" in msg:
+    if ("429 Client Error" in msg or "Too Many Requests" in msg or "503 Server Error" in msg
+            or ("403 Client Error" in msg and "google.com" in msg)):
         return "throttled"
+    if msg.startswith("Request error") and "Client Error" not in msg:
+        return "transport"
     return "failed"
 
 
@@ -196,13 +337,49 @@ def _num(v) -> float | None:
     return float(v)
 
 
+def _text(v) -> str:
+    if isinstance(v, str):
+        return v
+    return str(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
+
+
+def _clean_pending(v, now: float) -> dict | None:
+    """A pending entry with every field the scan reads well-typed, or None.
+
+    Unusable without a string url or with a published_at that is not an ISO
+    string; every other field is coerced (texts to str, source_lang to str or
+    None, matched to a list of str, first_seen to a number, tries to an int).
+    """
+    if not isinstance(v, dict) or not isinstance(v.get("url"), str):
+        return None
+    pub = v.get("published_at")
+    if pub is not None:
+        if not isinstance(pub, str):
+            return None
+        try:
+            datetime.fromisoformat(pub)
+        except ValueError:
+            return None
+    matched, first_seen, tries = v.get("matched"), _num(v.get("first_seen")), _num(v.get("tries"))
+    return {
+        "url": v["url"], "title": _text(v.get("title")), "summary": _text(v.get("summary")),
+        "published_at": pub, "source_domain": _text(v.get("source_domain")),
+        "feed_domain": _text(v.get("feed_domain")) or "news.google.com",
+        "source_lang": v.get("source_lang") if isinstance(v.get("source_lang"), str) else None,
+        "matched": [m for m in matched if isinstance(m, str)] if isinstance(matched, list) else [],
+        "first_seen": first_seen if first_seen is not None else now,
+        "tries": int(tries) if tries is not None else 0,
+    }
+
+
 def _sanitize(data: dict, path: str) -> dict:
     """Keep only well-typed entries: a skewed file must not crash every scan.
 
-    Dropped entries are logged; the next save writes the clean document back,
-    so the file repairs itself.
+    Dropped or repaired entries are logged; the next save writes the clean
+    document back, so the file repairs itself.
     """
     bad = 0
+    now = time.time()
     resolved = {}
     for k, v in (data.get("resolved") or {}).items() if isinstance(data.get("resolved"), dict) else ():
         if (isinstance(k, str) and isinstance(v, list) and len(v) == 3 and isinstance(v[0], str)
@@ -212,10 +389,26 @@ def _sanitize(data: dict, path: str) -> dict:
             bad += 1
     pending = {}
     for k, v in (data.get("pending") or {}).items() if isinstance(data.get("pending"), dict) else ():
-        if (isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("url"), str)
-                and _num(v.get("first_seen", 0)) is not None
-                and isinstance(v.get("matched", []), list)):
-            pending[k] = v
+        entry = _clean_pending(v, now) if isinstance(k, str) else None
+        if entry is None or entry != v:
+            bad += 1
+        if entry is not None:
+            pending[k] = entry
+    undecodable = {}
+    for k, v in (data.get("undecodable") or {}).items() if isinstance(data.get("undecodable"), dict) else ():
+        if isinstance(k, str) and _num(v) is not None:
+            undecodable[k] = _num(v)
+        else:
+            bad += 1
+    raw_pace, pace = data.get("pace") or {}, {}
+    if isinstance(raw_pace, dict) and _num(raw_pace.get("budget")) is not None:
+        pace = {"budget": int(_num(raw_pace["budget"]))}
+    elif raw_pace:
+        bad += 1
+    history = []
+    for row in data.get("history") or [] if isinstance(data.get("history"), list) else ():
+        if isinstance(row, list) and len(row) == 4 and all(_num(x) is not None for x in row):
+            history.append([float(x) for x in row])
         else:
             bad += 1
     raw_block = data.get("block") or {}
@@ -229,8 +422,9 @@ def _sanitize(data: dict, path: str) -> dict:
     elif raw_block:
         bad += 1
     if bad:
-        log.warning("gnews state %s: %d malformed entr(y/ies) dropped", path, bad)
-    return {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block}
+        log.warning("gnews state %s: %d malformed entr(y/ies) dropped or repaired", path, bad)
+    return {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block,
+            "history": history, "pace": pace, "undecodable": undecodable}
 
 
 def _read(path: str) -> dict:
@@ -254,11 +448,65 @@ class GNewsState:
     resolved: dict[str, list] = field(default_factory=dict)   # key -> [url, domain, ts]
     pending: dict[str, dict] = field(default_factory=dict)    # key -> item fields + matched + first_seen
     block: dict = field(default_factory=dict)                 # until, strikes, reason, since
+    history: list[list[float]] = field(default_factory=list)  # [ts, decoded, completed, expired] per scan
+    pace: dict = field(default_factory=dict)                  # budget (decodes per scan)
+    undecodable: dict[str, float] = field(default_factory=dict)  # key -> ts of Google's "cannot decode"
     # this scan's deltas, merged into the file at save time
     new_resolved: dict[str, list] = field(default_factory=dict)
     new_pending: dict[str, dict] = field(default_factory=dict)
     done_pending: set[str] = field(default_factory=set)
     new_block: dict | None = None
+    new_history: list[list[float]] = field(default_factory=list)
+    new_pace: dict | None = None
+    new_undecodable: dict[str, float] = field(default_factory=dict)
+
+    # -- pacing --------------------------------------------------------------
+    def pace_budget(self) -> int:
+        """The paced budget (PACE_FLOOR on a state without a pace), clamped."""
+        b = _num(self.pace.get("budget"))
+        return min(DECODES_PER_SCAN, max(PACE_FLOOR, PACE_FLOOR if b is None else int(b)))
+
+    def decode_budget(self) -> int:
+        """Decoder calls this scan may start."""
+        b = self.pace_budget()
+        if self.block:                       # a lapsed hold not yet cleared: probe gently
+            b = min(b, PACE_FLOOR)
+        if len(self.pending) > PACE_QUEUE_LARGE:
+            b = min(b, PACE_DRAIN_CEILING)
+        return min(b, DECODES_PER_SCAN)
+
+    def update_pace(self, *, budget: int, tripped: bool, throttled: bool, clean: bool, spent: bool) -> int:
+        """The next scans' paced budget after this one (see PACE_FLOOR)."""
+        base = self.pace_budget()
+        if tripped:
+            nb = PACE_FLOOR
+        elif throttled:
+            nb = max(PACE_FLOOR, base // 2)
+        elif clean and spent:
+            nb = max(base, min(DECODES_PER_SCAN, budget + PACE_STEP))
+        else:
+            nb = base
+        if nb != base or not self.pace:
+            self.new_pace = {"budget": nb}
+        return nb
+
+    # -- undecodable ---------------------------------------------------------
+    def mark_undecodable(self, url: str, now: float) -> None:
+        self.new_undecodable[wrapper_key(url)] = now
+
+    def is_undecodable(self, url: str, now: float) -> bool:
+        k = wrapper_key(url)
+        ts = self.new_undecodable.get(k, self.undecodable.get(k))
+        return ts is not None and now - ts <= UNDECODABLE_TTL_S
+
+    # -- rolling judgement -------------------------------------------------
+    def record_scan(self, now: float, decoded: int, completed: int, expired: int) -> None:
+        self.new_history.append([now, float(decoded), float(completed), float(expired)])
+
+    def rolling(self, now: float) -> tuple[int, int, int]:
+        """(decoded, completed, expired) over ROLLING_WINDOW_S, this scan's record included."""
+        rows = [r for r in self.history + self.new_history if now - r[0] <= ROLLING_WINDOW_S]
+        return (int(sum(r[1] for r in rows)), int(sum(r[2] for r in rows)), int(sum(r[3] for r in rows)))
 
     # -- block -------------------------------------------------------------
     def blocked_until(self) -> float:
@@ -305,6 +553,9 @@ class GNewsState:
         self.new_pending[k] = entry
         self.done_pending.discard(k)
 
+    def expired(self, entry: dict, now: float) -> bool:
+        return now - float(entry.get("first_seen", now)) > PENDING_TTL_S
+
     def drop_pending(self, key: str) -> None:
         self.done_pending.add(key)
         self.new_pending.pop(key, None)
@@ -328,6 +579,9 @@ def load(*, readonly: bool = False) -> GNewsState:
         resolved=dict(data.get("resolved") or {}),
         pending=dict(data.get("pending") or {}),
         block=dict(data.get("block") or {}),
+        history=list(data.get("history") or []),
+        pace=dict(data.get("pace") or {}),
+        undecodable=dict(data.get("undecodable") or {}),
     )
 
 
@@ -357,12 +611,26 @@ def save(state: GNewsState, now: float | None = None) -> dict:
                         block = state.new_block
                 else:
                     block = state.new_block
-            n_res0, n_pen0 = len(resolved), len(pending)
+            n_res0 = len(resolved)
             resolved = {k: v for k, v in resolved.items() if now - float(v[2]) <= RESOLVED_TTL_S}
-            expired = {k for k, v in pending.items() if now - float(v.get("first_seen", now)) > PENDING_TTL_S}
-            for k in expired:
-                pending.pop(k)
-            doc = {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block}
+            history = [r for r in list(disk.get("history") or []) + state.new_history
+                       if now - r[0] <= ROLLING_WINDOW_S]
+            pace = dict(disk.get("pace") or {})
+            if state.new_pace is not None:
+                disk_b, loaded_b = pace.get("budget"), state.pace.get("budget")
+                if disk_b is not None and disk_b != loaded_b:
+                    # Another job re-paced after this one loaded: the lower budget wins.
+                    pace = {"budget": min(int(disk_b), int(state.new_pace["budget"]))}
+                else:
+                    pace = dict(state.new_pace)
+            undecodable = dict(disk.get("undecodable") or {})
+            undecodable.update(state.new_undecodable)
+            undecodable = {k: v for k, v in undecodable.items() if now - v <= UNDECODABLE_TTL_S}
+            # Pending entries are NOT pruned here: expiry is the scan's job
+            # (pipeline.run_search), which counts it (zero_yield's
+            # gnews_pending_expired). A silent prune would be uncounted loss.
+            doc = {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block,
+                   "history": history, "pace": pace, "undecodable": undecodable}
             # Temp files are only ever created under this lock, so any found
             # now is a crashed writer's leftover.
             for name in os.listdir(state.directory):
@@ -371,20 +639,10 @@ def save(state: GNewsState, now: float | None = None) -> dict:
                         os.unlink(os.path.join(state.directory, name))
                     except OSError:
                         pass
-            fd, tmp = tempfile.mkstemp(prefix=".gnews_state.", dir=state.directory)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(doc, f, separators=(",", ":"))
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, path)
-            except BaseException:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            # 0600 from creation, temp name `.gnews_state.json.<pid>.tmp`, os.replace.
+            atomic_private_write(Path(path), json.dumps(doc, separators=(",", ":")))
     except OSError as e:
         log.warning("gnews state %s not saved (%s)", path, e)
         return {"saved": False}
     return {"saved": True, "resolved": len(resolved), "pending": len(pending),
-            "pruned_resolved": n_res0 - len(resolved), "expired_pending": len(expired)}
+            "pruned_resolved": n_res0 - len(resolved)}

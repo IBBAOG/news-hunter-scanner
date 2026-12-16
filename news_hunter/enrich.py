@@ -35,7 +35,7 @@ from dateutil import parser as date_parser
 from .date_credibility import PageEvidence, parse_date_value, record_page
 from .fetcher import RSS_THIN_SUMMARY_CHARS, RawItem
 from .filter import strip_wp_footer
-from .gnews_guard import DECODER_BREAKER, GNewsDeferred, classify_failure
+from .gnews_guard import DECODER_BREAKER, GNewsDeferred, GNewsTransient, classify_failure
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +50,16 @@ except Exception:  # noqa: BLE001
         exc_info=True,
     )
     gnewsdecoder = None  # type: ignore
+
+if gnewsdecoder is not None:
+    try:
+        import googlenewsdecoder.new_decoderv2 as _gnews_impl  # type: ignore
+
+        from .gnews_guard import install_keepalive
+
+        install_keepalive(_gnews_impl)
+    except Exception as e:  # noqa: BLE001 - keep-alive is an optimisation, never a crash
+        log.warning("googlenewsdecoder keep-alive not installed: %s", e)
 
 # Pool dedicado para gnewsdecoder. A concorrencia e controlada externamente
 # pelo pipeline (fase de pre-resolucao separada), entao 8 workers e suficiente.
@@ -238,17 +248,19 @@ def _resolve_google_news_url(url: str) -> tuple[str, str]:
     # call Google; the pipeline carries the wrapper over (gnews_guard.py).
     if not DECODER_BREAKER.allow():
         raise GNewsDeferred(DECODER_BREAKER.reason or "decoder held")
+    fut = _gnews_ex.submit(gnewsdecoder, url, interval=0)
     try:
-        fut = _gnews_ex.submit(gnewsdecoder, url, interval=0)
         res = fut.result(timeout=_GNEWS_TIMEOUT)
     except FutureTimeoutError:
+        # Still queued in _gnews_ex: never let it run (and call Google) late.
+        fut.cancel()
         log.debug("gnewsdecoder timeout em %s", url)
-        DECODER_BREAKER.record("failed")
-        return url, urlparse(url).netloc.lower()
+        DECODER_BREAKER.record("transport")
+        raise GNewsTransient("timeout") from None
     except Exception as e:  # noqa: BLE001
         log.debug("gnewsdecoder falhou em %s: %s", url, e)
-        DECODER_BREAKER.record("failed")
-        return url, urlparse(url).netloc.lower()
+        DECODER_BREAKER.record("transport")
+        raise GNewsTransient(f"{type(e).__name__}: {e}") from None
     # googlenewsdecoder <=0.1.7 reports `status`; 0.2.x renamed it `success`.
     # Accept both so a version bump can never zero the resolve stage again.
     if (
@@ -260,11 +272,14 @@ def _resolve_google_news_url(url: str) -> tuple[str, str]:
         real = res["decoded_url"]
         return real, urlparse(real).netloc.lower()
     outcome = classify_failure(res)
-    DECODER_BREAKER.record(outcome, str(res.get("message", "")) if isinstance(res, dict) else "")
-    if outcome != "failed":
-        # Google said "too many requests" / "sorry": not this wrapper's fault.
+    msg = str(res.get("message", "")) if isinstance(res, dict) else ""
+    DECODER_BREAKER.record(outcome, msg)
+    if outcome in ("throttled", "sorry"):
+        # Google refused the client (429 / 403 / 503 / sorry): not this wrapper's fault.
         raise GNewsDeferred(outcome)
-    return url, urlparse(url).netloc.lower()
+    if outcome == "transport":
+        raise GNewsTransient(msg[:200])
+    return url, urlparse(url).netloc.lower()   # Google's answer: not decodable
 
 
 def _time_datetime(soup) -> datetime | None:
@@ -378,10 +393,7 @@ def enrich_item(item: RawItem, *, resolve_google_news: bool = False, need_snippe
     extracted_title = ""
 
     if resolve_google_news and item.url.startswith("https://news.google.com/"):
-        try:
-            resolved_url, resolved_domain = _resolve_google_news_url(item.url)
-        except GNewsDeferred:
-            resolved_url, resolved_domain = item.url, item.source_domain
+        resolved_url, resolved_domain = _resolve_google_news_url(item.url)
     else:
         resolved_url, resolved_domain = item.url, item.source_domain
 
