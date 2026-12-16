@@ -14,14 +14,24 @@ concurrency:
 
 jobs:
   scan:
-    runs-on: [self-hosted, linux, scanner]
+    runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/scanner-venv
+      # No `cache: pip` on purpose (same class the translate probe hit): the
+      # install below runs with --no-cache-dir, so ~/.cache/pip stays empty and
+      # the setup-python post-cache step fails the JOB with "Cache folder path
+      # ... doesn't exist" even though the scan step exits 0 and writes rows.
+      # Dropping the cache leaves a green scan reading green; the install is
+      # unchanged (it never populated the cache anyway).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install --no-cache-dir -r requirements.txt
 
       - run: python news_hunter_service.py --once
         env:
@@ -29,36 +39,13 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           BRASIL_ENERGIA_USER: ${{ secrets.BRASIL_ENERGIA_USER }}
           BRASIL_ENERGIA_PASS: ${{ secrets.BRASIL_ENERGIA_PASS }}
-          # Brasil Energia has its own allowlist run, scan_brasil_energia.yml
-          # (SCAN_ONLY_SOURCES): only an allowlist run is judged per source by
-          # the zero-yield guard, so a blocked BE listing (Cloudflare 403'd
-          # GitHub-hosted IPs from 2026-08-24; last BE row of the cloud scan
-          # 2026-11-03 16:25 UTC) turns THAT job red instead of hiding inside a
-          # green full scan.
+          # A fresh runner and IP per run: no Google News guard state, pacing or
+          # hold, only this run's breaker (news_hunter/gnews_guard.py, mode();
+          # also the default on any GitHub-hosted runner).
+          NEWS_HUNTER_GNEWS_GUARD: ephemeral
+          # Cloudflare 403s GitHub-hosted IPs on brasilenergia.com.br: /login
+          # since 2026-08-24, every page this scan requests since 2026-11-03
+          # (last BE row 2026-11-03 16:25 UTC). Brasil Energia is scanned
+          # from the SectorData self-hosted runner instead
+          # (news_hunter_brasil_energia_scan.yml, SCAN_ONLY_SOURCES).
           SCAN_SKIP_SOURCES: brasil_energia
-
-  dispatch_brasil_energia:
-    # Brasil Energia's 30-min clock (scripts/brasil_energia_slot.py): the run
-    # of this workflow created in a :25-:29 or :55-:59 window dispatches
-    # scan_brasil_energia.yml, whose native cron drops slots. Its own job so
-    # that only this short step holds a token that can dispatch workflows
-    # (actions: write); the scan job keeps contents: read. continue-on-error:
-    # a failed dispatch never turns the scan red; the BE workflow's silence
-    # check in the SectorData pager covers it.
-    runs-on: [self-hosted, linux, scanner]
-    timeout-minutes: 3
-    continue-on-error: true
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/scanner-venv
-
-      - name: Dispatch the Brasil Energia scan in its slot
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -m scripts.brasil_energia_slot dispatch

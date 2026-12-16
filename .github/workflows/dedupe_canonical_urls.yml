@@ -26,18 +26,20 @@ concurrency:
 
 jobs:
   dedupe:
-    runs-on: [self-hosted, linux, scanner]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Long maintenance: one at a time across the repo (.github/actions/scanner-venv).
-    concurrency:
-      group: scanner-maintenance
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/scanner-venv
+      # No `cache: pip`: see scan.yml (the --no-cache-dir install leaves the
+      # cache folder empty and the setup-python post step would fail the job).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install --no-cache-dir -r requirements.txt
 
       - env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

@@ -5,8 +5,7 @@ name: Refresh Brasil Energia cookie
 # /login included, so this job failed on almost every run. The be-auth cookie in
 # SectorData's clipping_cookies is now refreshed daily from the SectorData
 # self-hosted (residential IP) runner by brasil_energia_cookie_refresh.yml in
-# the SectorData repo. Kept for manual runs only (since 2026-12 on this repo's
-# self-hosted runner on the Oracle A1, whose IP passes the BE login).
+# the SectorData repo. Kept for manual runs only.
 
 on:
   workflow_dispatch:
@@ -20,14 +19,19 @@ concurrency:
 
 jobs:
   refresh:
-    runs-on: [self-hosted, linux, scanner]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/scanner-venv
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install --no-cache-dir -r requirements.txt
 
       - name: Refresh cookie
         run: python -m scripts.refresh_brasil_energia_cookie

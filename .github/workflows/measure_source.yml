@@ -54,18 +54,27 @@ permissions:
 
 jobs:
   measure:
-    runs-on: [self-hosted, linux, scanner]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Long maintenance: one at a time across the repo (.github/actions/scanner-venv).
-    concurrency:
-      group: scanner-maintenance
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/scanner-venv
+      # No `cache: pip` here on purpose (dropped 2026-09-14, same fix as
+      # 4b3d8ba on backfill_snippets.yml). Paired with the --no-cache-dir
+      # install below, setup-python's POST step finds no
+      # /home/runner/.cache/pip and fails the whole job in cleanup
+      # ("Cache folder path is retrieved for pip but doesn't exist on disk").
+      # Every measure_source run up to and including 2026-09-14 therefore ended
+      # `conclusion: failure` on top of a perfectly good measurement table — a
+      # red that trains the reader to ignore reds on the one workflow whose
+      # output decides whether a source gets registered.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install --no-cache-dir -r requirements.txt
 
       # URLS goes through the environment, NOT through `${{ }}` inside the
       # command. Interpolating it inline pastes the raw URL into the script, so
@@ -85,8 +94,7 @@ jobs:
           gnews=()
           for d in $GNEWS_EN; do gnews+=(--gnews-en "$d"); done
           # HOURS / FEED_TIMEOUT / PERSISTED and the two boolean flags take the same
-          # environment route: on a self-hosted runner an inlined input is shell
-          # code on the host.
+          # environment route: an inlined input is shell code on the runner.
           extra=()
           if [ -n "$FEED_TIMEOUT" ]; then extra+=(--feed-timeout "$FEED_TIMEOUT"); fi
           if [ -n "$PERSISTED" ]; then extra+=(--persisted "$PERSISTED"); fi
