@@ -12,7 +12,10 @@ may fall back to a GitHub-hosted image, and the self-hosted contract is pinned
   setup-python or per-run pip install anywhere;
 * triggers: workflow_dispatch and schedule ONLY (an allowlist: no pull_request,
   pull_request_target, workflow_run, issue_comment... ever reaches the host);
-* `permissions: contents: read` on every workflow, nothing wider on a job;
+* `permissions: contents: read` on every workflow, nothing wider on a job,
+  except scan.yml's dispatch_brasil_energia (`actions: write`, one step that
+  only runs scripts/brasil_energia_slot.py: the job that gives Brasil Energia
+  its 30-min clock, since that workflow's native cron drops slots);
 * no `${{ ... }}` that mentions `inputs` or `github.event` anywhere inside a
   `run:` script, in any letter case and whatever the expression around it (`||`,
   `&&`, format(), toJSON(), index syntax `inputs['url']`):
@@ -22,7 +25,8 @@ may fall back to a GitHub-hosted image, and the self-hosted contract is pinned
   always has one); scan.yml and the BE scan stay out of it;
 * the venv action: wheels only, import check before the atomic rename, readers
   never see a partial venv and a live venv is never deleted;
-* Brasil Energia keeps its own allowlist job and the full scan keeps skipping it.
+* Brasil Energia keeps its own allowlist job and the full scan keeps skipping it;
+  its native cron stays as a backup and its concurrency group never runs two at once.
 """
 from __future__ import annotations
 
@@ -105,12 +109,29 @@ def test_triggers_are_an_allowlist():
         assert triggers and triggers <= ALLOWED_TRIGGERS, (path.name, triggers - ALLOWED_TRIGGERS)
 
 
+# The one job with more than contents: read, and exactly what it may hold.
+WIDER_JOBS = {("scan.yml", "dispatch_brasil_energia"): {"contents": "read", "actions": "write"}}
+
+
 def test_every_workflow_reads_contents_only():
     for path in WORKFLOWS:
         wf = _load(path)
         assert wf.get("permissions") == {"contents": "read"}, path.name
         for job_id, job in wf["jobs"].items():
-            assert job.get("permissions", {"contents": "read"}) == {"contents": "read"}, (path.name, job_id)
+            want = WIDER_JOBS.get((path.name, job_id), {"contents": "read"})
+            assert job.get("permissions", {"contents": "read"}) == want, (path.name, job_id)
+
+
+def test_only_the_dispatch_step_sees_the_token():
+    for path in WORKFLOWS:
+        text = path.read_text(encoding="utf-8")
+        hits = len(re.findall(r"(?i)github\.token|secrets\.GITHUB_TOKEN", text))
+        assert hits == (1 if path.name == "scan.yml" else 0), (path.name, hits)
+    job = _load(ROOT / ".github" / "workflows" / "scan.yml")["jobs"]["dispatch_brasil_energia"]
+    runs = [s for s in job["steps"] if "run" in s]
+    assert runs == [{"name": "Dispatch the Brasil Energia scan in its slot",
+                     "env": {"GH_TOKEN": "${{ github.token }}"},
+                     "run": "python -m scripts.brasil_energia_slot dispatch"}]
 
 
 def test_no_input_or_event_expression_is_inlined_into_a_run_script():
@@ -195,4 +216,18 @@ def test_brasil_energia_keeps_its_own_allowlist_job():
     assert env["SCAN_ONLY_SOURCES"] == "brasil_energia"
     assert {"BRASIL_ENERGIA_USER", "BRASIL_ENERGIA_PASS", "SUPABASE_URL", "SUPABASE_SERVICE_KEY"} <= set(env)
     assert "workflow_dispatch" in _triggers(be)
-    assert be["concurrency"]["cancel-in-progress"] is False
+    assert be["concurrency"] == {"group": "news-hunter-brasil-energia-scan", "cancel-in-progress": False}
+
+
+def test_scan_yml_dispatches_brasil_energia_beside_the_scan():
+    wf = _load(ROOT / ".github" / "workflows" / "scan.yml")
+    job = wf["jobs"]["dispatch_brasil_energia"]
+    # Beside the scan, never after it: the next 5-min dispatch cancels the whole run.
+    assert "needs" not in job and all("needs" not in j for j in wf["jobs"].values())
+    assert job["continue-on-error"] is True, "a failed dispatch must not turn the scan red"
+    assert job["timeout-minutes"] <= 3
+    be = _load(ROOT / ".github" / "workflows" / "scan_brasil_energia.yml")
+    # The dispatch sends no inputs: a required one would make every dispatch fail.
+    assert not (_triggers(be)["workflow_dispatch"] or {}).get("inputs")
+    # The native cron stays as the backup clock, on the dispatched slots.
+    assert _triggers(be)["schedule"] == [{"cron": "27,57 * * * *"}]
