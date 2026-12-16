@@ -13,8 +13,9 @@ may fall back to a GitHub-hosted image, and the self-hosted contract is pinned
 * triggers: workflow_dispatch and schedule ONLY (an allowlist: no pull_request,
   pull_request_target, workflow_run, issue_comment... ever reaches the host);
 * `permissions: contents: read` on every workflow, nothing wider on a job;
-* no `${{ ... }}` that mentions `inputs.` or `github.event.` anywhere inside a
-  `run:` script, whatever the expression around it (`||`, `&&`, format()):
+* no `${{ ... }}` that mentions `inputs` or `github.event` anywhere inside a
+  `run:` script, in any letter case and whatever the expression around it (`||`,
+  `&&`, format(), toJSON(), index syntax `inputs['url']`):
   inputs travel through `env:`, an inlined input is shell code on the host;
 * the long maintenance workflows share the job-level concurrency group
   `scanner-maintenance` (two instances: they never hold both, so scan.yml
@@ -40,7 +41,9 @@ MAINTENANCE = {
     "backfill_snippets.yml", "diagnose_date_credibility.yml", "measure_source.yml",
 }
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
-TAINTED = re.compile(r"\binputs\.|\bgithub\.event\.")
+# Any mention, whatever follows (`.`, `[`, `)`, end) and in any letter case (expressions are
+# case-insensitive): inputs['url'], toJSON(inputs), github.event['inputs'], INPUTS.url.
+TAINTED = re.compile(r"(?i)\b(inputs|github\.event)\b")
 
 # requirements.txt distribution name -> the module the venv check imports.
 IMPORT_NAME = {
@@ -132,9 +135,17 @@ def test_the_inline_check_catches_every_shape():
         "echo ${{ format('{0}', inputs.x) }}",
         "echo ${{\n  inputs.multi_line }}",
         "echo ${{ github.event.head_commit.message }}",
+        # Third review round: index syntax, whole-object serialisation, letter case.
+        "echo ${{ inputs['url'] }}",
+        "echo ${{ toJSON(inputs) }}",
+        "echo ${{ toJSON(github.event) }}",
+        "echo ${{ github.event['inputs']['url'] }}",
+        "echo ${{ INPUTS.url }}",
+        "echo ${{ GitHub.Event.inputs.url }}",
     ]:
         assert inlined_inputs(line), line
-    for line in ["echo ${{ runner.temp }}", "echo $INPUTS_URL", "echo ${{ github.run_id }}"]:
+    for line in ["echo ${{ runner.temp }}", "echo $INPUTS_URL", "echo ${{ github.run_id }}",
+                 "echo ${{ github.event_name }}", "echo ${{ steps.x.outputs.inputs_seen }}"]:
         assert not inlined_inputs(line), line
 
 

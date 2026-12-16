@@ -1,4 +1,5 @@
-"""The probe workflows (diagnose_feed, diagnose_snippet, measure_source) refuse URLs that do not
+"""The probe workflows (diagnose_feed, diagnose_snippet, measure_source, diagnose_date_credibility's
+--dry-run / --feeds) refuse URLs that do not
 point at the public internet before anything is fetched: they run on a self-hosted runner, and a
 dispatch input naming the host, the cloud metadata service (169.254.169.254) or a private range
 would otherwise read the host's network and print it into the job log (scripts/_public_url.py)."""
@@ -9,7 +10,7 @@ import socket
 import pytest
 
 from scripts import _public_url as guard
-from scripts import diagnose_feed, diagnose_snippet, measure_source
+from scripts import diagnose_date_credibility, diagnose_feed, diagnose_snippet, measure_source
 
 
 def _resolver(mapping):
@@ -57,6 +58,8 @@ def test_refuse_non_public_names_the_first_offender(monkeypatch):
     (diagnose_feed.main, ["http://169.254.169.254/opc/v1/instance/"]),
     (diagnose_snippet.main, ["https://ok.example/a", "http://127.0.0.1:8080/"]),
     (measure_source.main, ["http://10.0.0.111/feed", "--allow-fallback-keywords"]),
+    (diagnose_date_credibility.main, ["--dry-run", "http://169.254.169.254/opc/v1/instance/"]),
+    (diagnose_date_credibility.main, ["--feeds", "https://ok.example/rss", "http://[::1]:5432/"]),
 ])
 def test_each_probe_refuses_before_fetching_anything(monkeypatch, capsys, main, argv):
     monkeypatch.setattr(socket, "getaddrinfo", _resolver({"ok.example": ["8.8.8.8"]}))
@@ -64,8 +67,9 @@ def test_each_probe_refuses_before_fetching_anything(monkeypatch, capsys, main, 
     def no_network(*_a, **_k):
         raise AssertionError("nothing may be fetched or read for a refused URL")
 
-    for mod in (diagnose_feed, diagnose_snippet, measure_source):
-        for name in ("_fetch_one", "fetch_html", "enrich_item", "get_config", "requests"):
+    for mod in (diagnose_feed, diagnose_snippet, measure_source, diagnose_date_credibility):
+        for name in ("_fetch_one", "fetch_html", "enrich_item", "get_config", "requests", "run_dry", "run_feeds",
+                     "_fetch_standard_sitemap"):
             if hasattr(mod, name):
                 monkeypatch.setattr(mod, name, no_network)
     assert main(argv) == 2
