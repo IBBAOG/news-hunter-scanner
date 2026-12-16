@@ -50,6 +50,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -125,8 +126,11 @@ PACE_DRAIN_CEILING = 60
 #: A wrapper Google answered it cannot decode is not sent again for this long
 #: (it may stay in the feed for its whole 24 h window): one attempt per link,
 #: not one per scan, which also keeps a few bad links from filling the rolling
-#: judgement with failures on a quiet night. Short enough that links failed by
-#: a broken decoder are retried within the window once it is fixed.
+#: judgement with failures on a quiet night. Only while the decoder demonstrably
+#: works (a decode in this scan or in the rolling window, pipeline.run_search):
+#: with none, "cannot decode" may be the decoder's fault (a changed protocol, a
+#: 200 captcha page), so the link stays queued and is sent again, its failures
+#: add up to a red scan, and a fixed decoder gets it back on the next scan.
 UNDECODABLE_TTL_S = 6 * 3600
 
 
@@ -163,6 +167,7 @@ class DecoderBreaker:
             self.throttled = 0
             self.transport = 0        # no answer: timeout, connection error, other 5xx
             self.failed = 0           # Google's answer: this wrapper cannot be decoded
+            self.local = 0            # rejected before any request to Google
             self.ok = 0
             self.held = held_reason is not None
             self.reason = held_reason
@@ -174,7 +179,7 @@ class DecoderBreaker:
             return not (self.held or self.tripped)
 
     def record(self, outcome: str, detail: str = "") -> None:
-        """outcome: ok | throttled | sorry | transport | failed (classify_failure)."""
+        """outcome: ok | throttled | sorry | transport | failed | local (classify_failure)."""
         with self._lock:
             if outcome == "ok":
                 self.ok += 1
@@ -185,6 +190,9 @@ class DecoderBreaker:
                 return
             if outcome == "failed":
                 self.failed += 1
+                return
+            if outcome == "local":
+                self.local += 1
                 return
             if outcome == "sorry":
                 self.throttled += 1
@@ -209,7 +217,8 @@ class DecoderBreaker:
         """The scan's block reason, or None. Tripped mid-scan; or -- too few
         answers to trip on the way -- a scan without a single decode whose
         answers were all throttled (ALL_THROTTLED_MIN+), or whose calls Google
-        never answered at all (NO_ANSWER_TRIP+: timeouts, transport errors)."""
+        never answered at all (NO_ANSWER_TRIP+: timeouts, transport errors; a
+        `local` rejection asked Google nothing, so it is no answer either)."""
         with self._lock:
             if self.tripped:
                 return self.reason
@@ -285,23 +294,43 @@ def install_keepalive(decoder_module) -> bool:
     return True
 
 
+#: googlenewsdecoder (0.1.7) messages written before any request to Google: the
+#: url's own format check, and the outer handler (every step that sends a
+#: request catches its own errors, so an exception reaching it is the library's).
+_LOCAL_PREFIXES = ("Invalid Google News URL format", "Error in get_base64_str",
+                   "Error in decode_google_news_url")
+#: requests' HTTPError text ends with "for url: <the url that answered>".
+_FOR_URL = re.compile(r"\bfor url: (\S+)")
+
+
+def _from_google(msg: str) -> bool:
+    """True when the HTTP error's url (after "for url:") is google.com or a subdomain."""
+    m = _FOR_URL.search(msg)
+    host = (urlparse(m.group(1)).hostname or "") if m else ""
+    return host == "google.com" or host.endswith(".google.com")
+
+
 def classify_failure(res: object) -> str:
-    """throttled | sorry | transport | failed, from a googlenewsdecoder failure dict.
+    """throttled | sorry | transport | failed | local, from a googlenewsdecoder failure dict.
 
     requests' own wording only ("429 Client Error", "Too Many Requests"): a bare
     "429" also matches an article id or a timestamp in the message.
-    `throttled` is Google refusing the CLIENT, not the link: a 429, a 403 from a
-    google.com host or a 503 (how a block can also look). `transport` is a
-    request that got no answer from Google (connection error, read timeout,
-    another 5xx). `failed` is Google's real answer about the link (no data
-    attributes, a parse error, an invalid url, 400 / 404 / 410): it cannot be
-    decoded.
+    `throttled` is Google refusing the CLIENT, not the link: a 429, a 403 whose
+    url's host is google.com or a subdomain of it (parsed, not a substring) or a
+    503 (how a block can also look). `transport` is a request that got no
+    answer from Google (connection error, read timeout, another 5xx). `failed`
+    is Google's real answer about the link (no data attributes, a parse error,
+    400 / 404 / 410): it cannot be decoded. `local` is the decoder rejecting
+    the link before asking Google (_LOCAL_PREFIXES): handled like `failed` by
+    the scan, but no evidence that Google answers (DecoderBreaker.verdict).
     """
     msg = str(res.get("message", "")) if isinstance(res, dict) else str(res)
+    if msg.startswith(_LOCAL_PREFIXES):
+        return "local"
     if "google.com/sorry" in msg:
         return "sorry"
     if ("429 Client Error" in msg or "Too Many Requests" in msg or "503 Server Error" in msg
-            or ("403 Client Error" in msg and "google.com" in msg)):
+            or ("403 Client Error" in msg and _from_google(msg))):
         return "throttled"
     if msg.startswith("Request error") and "Client Error" not in msg:
         return "transport"

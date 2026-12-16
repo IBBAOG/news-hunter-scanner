@@ -552,14 +552,48 @@ def test_a_carried_over_wrapper_whose_story_left_the_window_counts_as_expired(mo
     assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT
 
 
+def _proven(age_s=60):
+    """A decode in the rolling window `age_s` ago: the decoder demonstrably works."""
+    _seed_history([[time.time() - age_s, 1, 1, 0]])
+
+
 def test_a_carried_over_wrapper_google_cannot_decode_leaves_the_queue(monkeypatch):
     _seed_pending(3)
+    _proven()
     dec, enriched = Decoder("fail"), []
     _stubs(monkeypatch, lambda: [], dec, enriched)
     res = _run()
     assert len(dec.calls) == 3
     assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 3)
     assert _state()["pending"] == {}, "a decode failure is not retried forever (and never 'expires')"
+    assert len(_state()["undecodable"]) == 3
+    assert (res["gnews_guard"]["cannot_decode"], res["gnews_guard"]["cannot_decode_kept"]) == (3, 0)
+
+
+@pytest.mark.parametrize("history", [None, 31 * 60], ids=["no-history", "decode-out-of-window"])
+def test_without_a_decode_in_30_min_cannot_decode_keeps_the_link_queued(monkeypatch, history):
+    _seed_pending(3)
+    if history:
+        _proven(history)
+    dec, enriched = Decoder("fail"), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    res = _run()
+    assert (res["stage_stats"]["gnews_resolve"]["ok"], res["stage_stats"]["gnews_resolve"]["total"]) == (0, 3)
+    st = _state()
+    assert st["undecodable"] == {} and {e["tries"] for e in st["pending"].values()} == {2}
+    assert (res["gnews_guard"]["cannot_decode"], res["gnews_guard"]["cannot_decode_kept"]) == (3, 3)
+    dec.calls.clear()
+    _run()
+    assert len(dec.calls) == 3, "sent again next scan: its failures add up toward red"
+
+
+def test_one_decode_in_the_same_scan_proves_the_decoder(monkeypatch):
+    monkeypatch.setattr(pipeline, "RESOLVE_WORKERS", 1)
+    dec, enriched = _Script(["fail", "ok", "fail"]), []
+    _stubs(monkeypatch, lambda: _items(range(3)), dec, enriched)
+    res = _run()
+    assert (res["gnews_guard"]["cannot_decode"], res["gnews_guard"]["cannot_decode_kept"]) == (2, 0)
+    assert _state()["pending"] == {} and len(_state()["undecodable"]) == 2
 
 
 def test_a_carried_over_wrapper_resolves_from_the_queue_and_is_enriched(monkeypatch):
@@ -747,7 +781,8 @@ def test_f7_a_timed_out_wrapper_stays_queued_even_when_the_feed_dropped_it(monke
 def test_f7_googles_own_answers_are_definitive():
     for msg in ("Failed to fetch data attributes from Google News with the RSS URL.",
                 "Parsing error in decode_url: Expecting value: line 1 column 1",
-                "Invalid Google News URL format.",
+                "Unexpected error in get_decoding_params: boom",
+                "Error in decode_url: boom",
                 "Request error in get_decoding_params with RSS URL: 404 Client Error: Not Found for url: x"):
         assert gnews_guard.classify_failure({"message": msg}) == "failed", msg
     assert gnews_guard.classify_failure({"message": "Request error in decode_url: 502 Server Error: x"}) == "transport"
@@ -924,7 +959,22 @@ def test_b1_a_block_answering_403_or_503_backs_off_like_a_429(monkeypatch, code)
     ("Request error in decode_url: 410 Client Error: Gone for url: https://news.google.com/x", "failed"),
     ("Request error in decode_url: 500 Server Error: Internal Server Error for url: https://news.google.com/x",
      "transport"),
-    ("Error in decode_google_news_url: 'NoneType' object is not subscriptable", "failed"),
+    ("Error in decode_google_news_url: 'NoneType' object is not subscriptable", "local"),
+    ("Invalid Google News URL format.", "local"),
+    ("Error in get_base64_str: bad", "local"),
+    # A 403 is a block only from a google.com host, parsed after "for url:", never a substring.
+    ("Request error in get_decoding_params with RSS URL: 403 Client Error: Forbidden for url: "
+     "https://notgoogle.com.evil/x", "failed"),
+    ("Request error in decode_url: 403 Client Error: Forbidden for url: https://evil.example/?next=google.com",
+     "failed"),
+    ("Request error in decode_url: 403 Client Error: Forbidden for url: https://mygoogle.com/x", "failed"),
+    ("Request error in decode_url: 403 Client Error: Forbidden for url: https://www.google.com.attacker.example/x",
+     "failed"),
+    ("Request error in decode_url: 403 Client Error: Forbidden (google.com)", "failed"),
+    ("Request error in decode_url: 403 Client Error: Forbidden for url: https://consent.google.com/m?x=1",
+     "throttled"),
+    ("Request error in decode_url: 403 Client Error: Forbidden for url: https://google.com/x", "throttled"),
+    ("Request error in decode_url: 403 Client Error: Forbidden for url: https://NEWS.Google.COM/x", "throttled"),
     # any google.com/sorry page is the hard block, not only /sorry/index
     ("Request error in decode_url: 429 Client Error: Too Many Requests for url: "
      "https://www.google.com/sorry/Captcha?continue=https://news.google.com/", "sorry"),
@@ -935,6 +985,7 @@ def test_b1_classification(msg, outcome):
 
 def test_b1_400_404_410_answers_drop_the_link(monkeypatch):
     monkeypatch.setattr(pipeline, "RESOLVE_WORKERS", 1)
+    _proven()
     dec, enriched = _Script(["404"] * 10), []
     _stubs(monkeypatch, lambda: _items(range(10)), dec, enriched)
     res = _run()
@@ -959,6 +1010,28 @@ def test_b1_one_real_answer_means_google_is_answering(monkeypatch):
     dec, enriched = _Script(["fail"] + ["timeout"] * 6), []
     _stubs(monkeypatch, lambda: _items(range(7)), dec, enriched)
     assert _run()["gnews_blocked"] is None
+
+
+@pytest.mark.parametrize("local", ["Invalid Google News URL format.", "Error in get_base64_str: x",
+                                   "Error in decode_google_news_url: 'NoneType' object is not subscriptable"])
+def test_a_local_rejection_is_no_answer_from_google(monkeypatch, local):
+    # The reviewer's R6: one rejection the decoder made before asking Google must
+    # not switch the no-answer trip off for a scan Google never answered.
+    monkeypatch.setattr(pipeline, "RESOLVE_WORKERS", 1)
+    monkeypatch.setitem(_Script.MESSAGES, "local", local)
+    dec, enriched = _Script(["local"] + ["timeout"] * gnews_guard.NO_ANSWER_TRIP), []
+    _stubs(monkeypatch, lambda: _items(range(1 + gnews_guard.NO_ANSWER_TRIP)), dec, enriched)
+    res = _run()
+    assert res["gnews_blocked"]["state"] == "tripped", res["gnews_blocked"]
+    assert f"no answer from Google in {gnews_guard.NO_ANSWER_TRIP} decoder calls" in res["gnews_blocked"]["reason"]
+    assert service._zero_yield_exit(res) == service.GNEWS_BLOCKED_EXIT
+
+
+def test_the_breaker_counts_a_local_rejection_apart_from_googles_answers():
+    b = gnews_guard.DecoderBreaker()
+    b.record("local")
+    b.record("failed")
+    assert (b.local, b.failed, b.ok, b.transport, b.throttled) == (1, 1, 0, 0, 0)
 
 
 @pytest.mark.parametrize("n, trips", [(1, False), (2, True)])
@@ -1011,7 +1084,9 @@ def test_a2_every_pending_field_is_coerced_so_a_bad_file_is_never_fatal(monkeypa
 def test_b2_a_broken_decoder_behind_a_warm_cache_at_the_5_min_cadence(monkeypatch):
     """The reviewer's cadence simulation: k new links per scan, the failed ones staying
     in the feed or leaving it; history aged 5 min per scan. Red at the scan where the
-    30-min window holds zero_floor (5) failed attempts and no decode."""
+    30-min window holds zero_floor (5) failed attempts and no decode. With no decode
+    in the window nothing is marked undecodable, so every failed link is sent again
+    each scan (from the queue when the feed dropped it): 1+2+3 = 6 attempts at k=1."""
     def age(secs):
         d = _state()
         d["history"] = [[r[0] - secs] + r[1:] for r in d.get("history", [])]
@@ -1044,10 +1119,53 @@ def test_b2_a_broken_decoder_behind_a_warm_cache_at_the_5_min_cadence(monkeypatc
                     break
                 age(300)
             results[(k, stays)] = red_at
-    assert results == {(1, True): 5, (1, False): 5, (3, True): 2, (3, False): 2}, results
+    assert results == {(1, True): 3, (1, False): 3, (3, True): 2, (3, False): 2}, results
+
+
+def _age_state(secs):
+    d = _state()
+    d["history"] = [[r[0] - secs] + r[1:] for r in d.get("history", [])]
+    d["undecodable"] = {k: v - secs for k, v in d.get("undecodable", {}).items()}
+    if d.get("block"):
+        d["block"]["until"] -= secs
+    _write_state(d)
+
+
+@pytest.mark.parametrize("every", [1, 2], ids=["1-per-5min", "1-per-10min"])
+def test_quiet_night_broken_decoder_is_red_within_an_hour_and_a_fix_retries_at_once(monkeypatch, every):
+    """The reviewer's R1/R2: a warm cache, then the decoder answers "cannot decode" for
+    everything (a changed protocol, a 200 captcha page) while one new link arrives
+    every `every` scans. Red within an hour (12 scans); the moment it is fixed, every
+    link it failed is sent at once (none sits out UNDECODABLE_TTL_S)."""
+    monkeypatch.setattr(gnews_guard, "PACE_FLOOR", 100)
+    dec = Decoder("ok")
+    feed = {"ids": list(range(60))}
+    _stubs(monkeypatch, lambda: [it for i in feed["ids"] for it in _items([i], dom=f"www.d{i % 6}.com")],
+           dec, [])
+    _run()
+    _age_state(31 * 60)
+    dec.mode = "fail"
+    exits, broken, nxt = [], [], 1000
+    for scan in range(12):
+        if scan % every == 0:
+            broken.append(nxt)
+            feed["ids"] = feed["ids"] + [nxt]
+            nxt += 1
+        res = _run()
+        exits.append(service._zero_yield_exit(res))
+        _age_state(300)
+    red_at = next(i + 1 for i, e in enumerate(exits) if e)
+    assert red_at <= 12 and all(exits[red_at - 1:]), exits
+    assert red_at == {1: 3, 2: 4}[every], exits
+    assert _state()["undecodable"] == {}, "nothing marked while no decode proves the decoder"
+    dec.mode, dec.calls = "ok", []
+    res = _run()
+    assert {gnews_guard.wrapper_key(u) for u in dec.calls} >= {f"CBM{i}" for i in broken}
+    assert res["gnews_guard"]["undecodable"] == 0 and _state()["pending"] == {}
 
 
 def test_b2_an_undecodable_link_is_sent_once_not_every_scan(monkeypatch):
+    _proven()
     dec, enriched = Decoder("fail"), []
     _stubs(monkeypatch, lambda: _items(range(3)), dec, enriched)
     _run()
@@ -1174,6 +1292,25 @@ def test_b3_both_private_writers_share_one_implementation():
     assert gnews_guard.atomic_private_write is private_file.atomic_private_write
     assert brasilenergia_auth.atomic_private_write is private_file.atomic_private_write
     assert not hasattr(brasilenergia_auth, "_atomic_private_write")
+
+
+def test_save_prunes_the_undecodable_map_by_its_ttl():
+    now = time.time()
+    ttl = gnews_guard.UNDECODABLE_TTL_S
+    _write_state({"version": 1, "resolved": {}, "pending": {}, "block": {},
+                  "undecodable": {"OLD": now - ttl - 5, "EDGE": now - ttl + 5, "FRESH": now - 60}})
+    st = gnews_guard.load()
+    st.mark_undecodable("https://news.google.com/rss/articles/NEW?oc=5", now)
+    gnews_guard.save(st, now)
+    assert set(_state()["undecodable"]) == {"EDGE", "FRESH", "NEW"}
+    # A writer that loaded before another job marked a link keeps that link.
+    a = gnews_guard.load()
+    b = gnews_guard.load()
+    b.mark_undecodable("https://news.google.com/rss/articles/B?oc=5", now)
+    gnews_guard.save(b, now)
+    a.mark_undecodable("https://news.google.com/rss/articles/A?oc=5", now)
+    gnews_guard.save(a, now + ttl - 1)
+    assert set(_state()["undecodable"]) == {"NEW", "A", "B"}, "EDGE and FRESH aged out, A and B merged"
 
 
 def test_history_from_two_writers_merges_and_prunes():
