@@ -53,12 +53,18 @@ ZERO_YIELD_EXIT = 3
 # save that wrote nothing): run_search returns normally with a `fatal: ...`
 # entry in errors, so without this the job would end green.
 FATAL_EXIT = 1
+# Exit code of a scan whose Google News decoder was blocked: the breaker
+# tripped on Google's 429s / `sorry` redirect, or a previous trip's hold is
+# still on (news_hunter/gnews_guard.py). An outage, red, and told apart from a
+# zero yield (3); the wrappers are carried over, not lost.
+GNEWS_BLOCKED_EXIT = 4
 
 
 def _zero_yield_exit(result: dict) -> int:
     """0 when the scan is healthy. Otherwise one ERROR line per problem and:
-    FATAL_EXIT when run_search recorded a `fatal:` error, else ZERO_YIELD_EXIT
-    when a guarded stage tripped (see news_hunter/zero_yield.py).
+    FATAL_EXIT when run_search recorded a `fatal:` error, else GNEWS_BLOCKED_EXIT
+    when the Google News decoder was blocked, else ZERO_YIELD_EXIT when a
+    guarded stage tripped (see news_hunter/zero_yield.py).
     """
     from news_hunter.zero_yield import violations
 
@@ -68,8 +74,17 @@ def _zero_yield_exit(result: dict) -> int:
     tripped = violations(result.get("stage_stats"))
     for msg in tripped:
         log.error("ZERO-YIELD stage tripped: %s", msg)
+    blocked = result.get("gnews_blocked")
+    if blocked:
+        until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(blocked.get("until") or 0)))
+        msg = f"{blocked.get('state')}: {blocked.get('reason')} (decoder held until {until})"
+        log.error("GNEWS-BLOCKED Google News decoder blocked, %s", msg)
+        # A workflow-command annotation: the run summary names the outage.
+        print(f"::error title=Google News decoder blocked::{msg}", flush=True)
     if fatal:
         return FATAL_EXIT
+    if blocked:
+        return GNEWS_BLOCKED_EXIT
     return ZERO_YIELD_EXIT if tripped else 0
 
 
