@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import news_hunter_service  # noqa: E402
 from news_hunter import enrich, fetcher, pipeline, store, supabase_sync  # noqa: E402
 from news_hunter.fetcher import RawItem  # noqa: E402
-from news_hunter.zero_yield import RULES, new_stage_stats, violations  # noqa: E402
+from news_hunter.zero_yield import COUNT_RULES, RULES, new_stage_stats, violations  # noqa: E402
 
 _NOW = datetime.now(timezone.utc)
 
@@ -30,7 +30,7 @@ _NOW = datetime.now(timezone.utc)
 # 1. violations()
 # ---------------------------------------------------------------------------
 def test_new_stage_stats_covers_every_rule():
-    assert set(new_stage_stats()) == {r.name for r in RULES}
+    assert set(new_stage_stats()) == {r.name for r in RULES} | {r.name for r in COUNT_RULES}
 
 
 def test_healthy_scan_has_no_violation():
@@ -194,9 +194,12 @@ def test_real_resolver_with_missing_decoder_trips(monkeypatch):
     assert news_hunter_service._zero_yield_exit(res) == news_hunter_service.ZERO_YIELD_EXIT
 
 
-def test_resolve_deadline_cancelling_most_resolves_trips(monkeypatch):
-    """RESOLVE_EXTRA expiring before the decodes finish: the cancelled tail
-    counts as not decoded."""
+def test_resolve_deadline_carries_the_cancelled_tail_over(monkeypatch):
+    """RESOLVE_EXTRA expiring before the decodes finish. Until 2026-12-16 the
+    cancelled tail counted as not decoded and tripped this guard; since the
+    Google News guard (news_hunter/gnews_guard.py) it is CARRIED OVER to the
+    next scan, which submits it first: the ratio is decoded / completed
+    attempts, and a tail that never drains trips gnews_pending_expired."""
     monkeypatch.setattr(pipeline, "RESOLVE_EXTRA", 0.2)
 
     def _slow(url):
@@ -205,8 +208,9 @@ def test_resolve_deadline_cancelling_most_resolves_trips(monkeypatch):
 
     res = _scan(monkeypatch, 40, decode=_slow)
     s = res["stage_stats"]["gnews_resolve"]
-    assert s["total"] == 40 and s["ok"] < 20
-    assert news_hunter_service._zero_yield_exit(res) == news_hunter_service.ZERO_YIELD_EXIT
+    assert s["total"] == s["ok"] < 40, s                 # only the completed ones are judged
+    assert res["gnews_guard"]["deferred"] == 40 - s["total"]
+    assert news_hunter_service._zero_yield_exit(res) == 0
 
 
 def test_collect_crash_exits_fatal(monkeypatch, caplog):

@@ -1517,7 +1517,7 @@ def run_search(
         n_gnews_submitted = 0
         n_gnews_deferred = 0
         n_pending_in = 0
-        n_pending_window = 0
+        n_pending_expired = 0     # carried over, dropped unresolved (zero_yield COUNT rule)
 
         def _item_fields(it: RawItem, matched: list[str]) -> dict:
             return {
@@ -1605,9 +1605,12 @@ def run_search(
                 except (KeyError, TypeError, ValueError):
                     gstate.drop_pending(_pkey)
                     continue
-                if _pit.published_at is not None and not within_window(_pit.published_at, hours):
-                    gstate.drop_pending(_pkey)      # its story left the window
-                    n_pending_window += 1
+                # Too old, or its story left the window: lost, and counted.
+                if gstate.expired(_entry, _gnews_now) or (
+                    _pit.published_at is not None and not within_window(_pit.published_at, hours)
+                ):
+                    gstate.drop_pending(_pkey)
+                    n_pending_expired += 1
                     continue
                 _pk = normalize_url(_pit.url)
                 if _pk in seen_urls:
@@ -1721,20 +1724,23 @@ def run_search(
             done_resolve, nd_resolve = wait(
                 pending_resolve.keys(), timeout=RESOLVE_EXTRA
             )
-            n_guard_deferred = 0   # submitted, then deferred by the breaker (held / 429 / sorry)
+            n_completed = 0        # decode attempts that came back (answer, error or timeout)
             for fut in done_resolve:
                 it, matched = pending_resolve[fut]
                 try:
                     resolved_url, resolved_domain = fut.result()
                 except GNewsDeferred:
-                    n_guard_deferred += 1
-                    _defer(it, matched)
+                    _defer(it, matched)       # held / 429 / sorry: not an attempt
                     continue
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"resolve {it.url}: {e!s}")
                     resolved_url, resolved_domain = it.url, it.source_domain
+                n_completed += 1
                 if resolved_url.startswith("https://news.google.com/"):
-                    continue  # nao resolvido — descarta (re-collected next scan if still in the feed)
+                    # Google could not decode it: a failure, not a deferral. Off the
+                    # carry-over (re-collected next scan if still in the feed).
+                    gstate.drop_pending(wrapper_key(it.url))
+                    continue
                 n_decoded += 1
                 if not allowlist_run:
                     gstate.remember(it.url, resolved_url, resolved_domain, time.time())
@@ -1745,12 +1751,13 @@ def run_search(
                 it, matched = pending_resolve[fut]
                 _defer(it, matched)
 
-            # Wrappers the breaker deferred were never judged by Google as
-            # undecodable: a block is reported by gnews_blocked (exit 4), not
-            # as a zero yield.
-            stage_stats["gnews_resolve"] = {
-                "ok": n_decoded, "total": len(pending_resolve) - n_guard_deferred,
-            }
+            # decoded / COMPLETED attempts: carried-over wrappers (deadline,
+            # budget, breaker) are not failures; a block is gnews_blocked (exit
+            # 4); deferral that never drains is the expired COUNT below.
+            stage_stats["gnews_resolve"] = {"ok": n_decoded, "total": n_completed}
+            stage_stats["gnews_pending_expired"] = {"count": n_pending_expired}
+            if n_pending_expired:
+                log.warning("gnews guard: %d carried-over wrappers expired unresolved", n_pending_expired)
 
             _gnews_end = time.time()
             # The block verdict is the FULL scan's to give: an allowlist run (the
@@ -1778,15 +1785,15 @@ def run_search(
             _saved = gnews_guard.save(gstate, _gnews_end) if not allowlist_run else {"saved": False}
             gnews_counts = {
                 "cache_hit": n_gnews_cache, "submitted": n_gnews_submitted,
-                "deferred": n_gnews_deferred, "pending_in": n_pending_in,
-                "pending_left_window": n_pending_window,
+                "completed": n_completed, "deferred": n_gnews_deferred,
+                "pending_in": n_pending_in, "pending_expired": n_pending_expired,
                 "throttled": DECODER_BREAKER.throttled,
             }
             log.info(
-                "gnews guard: cache_hit=%d submitted=%d decoded=%d deferred=%d (429=%d) "
-                "pending_in=%d pending_left_window=%d | state %s",
-                n_gnews_cache, n_gnews_submitted, n_decoded, n_gnews_deferred,
-                DECODER_BREAKER.throttled, n_pending_in, n_pending_window,
+                "gnews guard: cache_hit=%d submitted=%d completed=%d decoded=%d deferred=%d (429=%d) "
+                "pending_in=%d pending_expired=%d | state %s",
+                n_gnews_cache, n_gnews_submitted, n_completed, n_decoded, n_gnews_deferred,
+                DECODER_BREAKER.throttled, n_pending_in, n_pending_expired,
                 ", ".join(f"{k}={v}" for k, v in _saved.items()),
             )
             log.info(

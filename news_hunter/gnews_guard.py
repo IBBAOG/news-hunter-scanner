@@ -20,7 +20,9 @@ Three parts, all in this module:
   url (each wrapper is decoded ONCE, pruned after 72 h); `pending` keeps the
   wrappers deferred by the breaker, the hold, the per-scan budget or the
   resolve deadline, with what the pipeline needs to finish them on the next
-  scan, which submits them first; `block` holds the decoder after a trip
+  scan, which submits them first (expired ones -- older than PENDING_TTL_S or
+  out of the window -- are dropped AND counted there, zero_yield's
+  gnews_pending_expired); `block` holds the decoder after a trip
   (BLOCK_BASE_MIN, doubled per consecutive tripped scan up to BLOCK_MAX_MIN),
   so the next scans do not each send their first burst into a blocked IP.
 * the scan result carries `gnews_blocked` while the breaker tripped or the
@@ -69,6 +71,9 @@ BLOCK_MAX_MIN = 120
 RESOLVED_TTL_S = 72 * 3600
 #: A pending wrapper older than this is dropped (and counted): its story left the window.
 PENDING_TTL_S = 24 * 3600
+#: Per-request timeout of the keep-alive shim (the library passes none, so a
+#: hung socket used to pin a decoder thread for good).
+HTTP_TIMEOUT_S = 6.0
 #: Decoder calls a single scan may start. A steady scan needs far fewer once
 #: the cache is warm (only new wrappers); this bounds the burst after a cold
 #: start or a lifted hold. Measured 2026-12-16: the A1 was hard-blocked after
@@ -151,6 +156,56 @@ class DecoderBreaker:
 
 
 DECODER_BREAKER = DecoderBreaker()
+
+
+class KeepAliveRequests:
+    """Stands in for the `requests` module inside googlenewsdecoder.new_decoderv2.
+
+    The library calls module-level requests.get/post, i.e. a NEW Session (new
+    TLS context, CA bundle load, handshake) for each of its 2-3 requests per
+    decode: ~165 ms CPU per decode, measured 2026-12-16 on the A1 and a PC
+    alike, ~23-39 ms with one kept-alive Session per thread. One Session per
+    worker thread (Session is not thread-safe); cookies cleared before every
+    call so no cookie outlives the call that set it, as before; a timeout on
+    every request.
+    """
+
+    def __init__(self, requests_module, session_factory=None):
+        self._requests = requests_module
+        self.exceptions = requests_module.exceptions
+        self._factory = session_factory or requests_module.Session
+        self._tl = threading.local()
+
+    def _session(self):
+        s = getattr(self._tl, "session", None)
+        if s is None:
+            s = self._tl.session = self._factory()
+        s.cookies.clear()
+        return s
+
+    def get(self, url, **kw):
+        kw.setdefault("timeout", HTTP_TIMEOUT_S)
+        return self._session().get(url, **kw)
+
+    def post(self, url, **kw):
+        kw.setdefault("timeout", HTTP_TIMEOUT_S)
+        return self._session().post(url, **kw)
+
+    def __getattr__(self, name):      # anything else the library may reach for
+        return getattr(self._requests, name)
+
+
+def install_keepalive(decoder_module) -> bool:
+    """Swap decoder_module.requests for a KeepAliveRequests; False if it has none."""
+    real = getattr(decoder_module, "requests", None)
+    if real is None:
+        log.warning("googlenewsdecoder: %s has no `requests` to wrap; keep-alive off",
+                    getattr(decoder_module, "__name__", decoder_module))
+        return False
+    if isinstance(real, KeepAliveRequests):
+        return True
+    decoder_module.requests = KeepAliveRequests(real)
+    return True
 
 
 def classify_failure(res: object) -> str:
@@ -305,6 +360,9 @@ class GNewsState:
         self.new_pending[k] = entry
         self.done_pending.discard(k)
 
+    def expired(self, entry: dict, now: float) -> bool:
+        return now - float(entry.get("first_seen", now)) > PENDING_TTL_S
+
     def drop_pending(self, key: str) -> None:
         self.done_pending.add(key)
         self.new_pending.pop(key, None)
@@ -357,11 +415,11 @@ def save(state: GNewsState, now: float | None = None) -> dict:
                         block = state.new_block
                 else:
                     block = state.new_block
-            n_res0, n_pen0 = len(resolved), len(pending)
+            n_res0 = len(resolved)
             resolved = {k: v for k, v in resolved.items() if now - float(v[2]) <= RESOLVED_TTL_S}
-            expired = {k for k, v in pending.items() if now - float(v.get("first_seen", now)) > PENDING_TTL_S}
-            for k in expired:
-                pending.pop(k)
+            # Pending entries are NOT pruned here: expiry is the scan's job
+            # (pipeline.run_search), which counts it (zero_yield's
+            # gnews_pending_expired). A silent prune would be uncounted loss.
             doc = {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block}
             # Temp files are only ever created under this lock, so any found
             # now is a crashed writer's leftover.
@@ -387,4 +445,4 @@ def save(state: GNewsState, now: float | None = None) -> dict:
         log.warning("gnews state %s not saved (%s)", path, e)
         return {"saved": False}
     return {"saved": True, "resolved": len(resolved), "pending": len(pending),
-            "pruned_resolved": n_res0 - len(resolved), "expired_pending": len(expired)}
+            "pruned_resolved": n_res0 - len(resolved)}
