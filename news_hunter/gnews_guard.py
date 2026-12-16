@@ -59,6 +59,9 @@ STATE_VERSION = 1
 
 #: Consecutive throttled decoder answers (429) that open the breaker.
 THROTTLE_RUN = 5
+#: ... or, interleaved with successes, this many 429s that are at least half of
+#: the answers (1 OK in 4 never builds a run of 5, yet it is throttling).
+THROTTLE_SHARE_MIN = 8
 #: Hold after the first tripped scan; doubled per consecutive tripped scan.
 BLOCK_BASE_MIN = 15
 BLOCK_MAX_MIN = 120
@@ -96,7 +99,7 @@ class DecoderBreaker:
         self.reset()
 
     def reset(self, *, held_reason: str | None = None) -> None:
-        with getattr(self, "_lock", threading.Lock()):
+        with self._lock:
             self.consecutive = 0
             self.throttled = 0
             self.ok = 0
@@ -125,6 +128,20 @@ class DecoderBreaker:
                 self.consecutive += 1
                 if self.consecutive >= THROTTLE_RUN:
                     self._trip(f"{self.consecutive} consecutive HTTP 429 from Google ({detail[:120]})")
+                elif self.throttled >= THROTTLE_SHARE_MIN and self.throttled >= self.ok:
+                    self._trip(f"{self.throttled} HTTP 429 against {self.ok} decodes ({detail[:120]})")
+
+    def verdict(self) -> str | None:
+        """The scan's block reason, or None. Tripped mid-scan, or -- too few
+        answers to trip on the way -- every answer of the scan was a 429."""
+        with self._lock:
+            if self.tripped:
+                return self.reason
+            if self.throttled > 0 and self.ok == 0:
+                self.tripped = True
+                self.reason = f"all {self.throttled} decoder answers were HTTP 429"
+                return self.reason
+            return None
 
     def _trip(self, reason: str) -> None:
         if not self.tripped and not self.held:
@@ -137,11 +154,15 @@ DECODER_BREAKER = DecoderBreaker()
 
 
 def classify_failure(res: object) -> str:
-    """throttled | sorry | failed, from a googlenewsdecoder failure dict."""
+    """throttled | sorry | failed, from a googlenewsdecoder failure dict.
+
+    requests' own wording only ("429 Client Error", "Too Many Requests"): a bare
+    "429" also matches an article id or a timestamp in the message.
+    """
     msg = str(res.get("message", "")) if isinstance(res, dict) else str(res)
-    if "/sorry/" in msg or "google.com/sorry" in msg:
+    if "google.com/sorry" in msg:
         return "sorry"
-    if "429" in msg or "Too Many Requests" in msg:
+    if "429 Client Error" in msg or "Too Many Requests" in msg:
         return "throttled"
     return "failed"
 
@@ -169,6 +190,49 @@ def _locked(directory: str):
         os.close(fd)
 
 
+def _num(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
+def _sanitize(data: dict, path: str) -> dict:
+    """Keep only well-typed entries: a skewed file must not crash every scan.
+
+    Dropped entries are logged; the next save writes the clean document back,
+    so the file repairs itself.
+    """
+    bad = 0
+    resolved = {}
+    for k, v in (data.get("resolved") or {}).items() if isinstance(data.get("resolved"), dict) else ():
+        if (isinstance(k, str) and isinstance(v, list) and len(v) == 3 and isinstance(v[0], str)
+                and isinstance(v[1], str) and _num(v[2]) is not None):
+            resolved[k] = [v[0], v[1], _num(v[2])]
+        else:
+            bad += 1
+    pending = {}
+    for k, v in (data.get("pending") or {}).items() if isinstance(data.get("pending"), dict) else ():
+        if (isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("url"), str)
+                and _num(v.get("first_seen", 0)) is not None
+                and isinstance(v.get("matched", []), list)):
+            pending[k] = v
+        else:
+            bad += 1
+    raw_block = data.get("block") or {}
+    block = {}
+    if isinstance(raw_block, dict) and raw_block:
+        until, strikes = _num(raw_block.get("until")), _num(raw_block.get("strikes", 1))
+        if until is not None and strikes is not None:
+            block = dict(raw_block, until=until, strikes=int(strikes))
+        else:
+            bad += 1
+    elif raw_block:
+        bad += 1
+    if bad:
+        log.warning("gnews state %s: %d malformed entr(y/ies) dropped", path, bad)
+    return {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block}
+
+
 def _read(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
@@ -179,8 +243,9 @@ def _read(path: str) -> dict:
         log.warning("gnews state %s unreadable (%s): starting empty", path, e)
         return {}
     if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
+        log.warning("gnews state %s has no version %d: starting empty", path, STATE_VERSION)
         return {}
-    return data
+    return _sanitize(data, path)
 
 
 @dataclass
@@ -283,13 +348,29 @@ def save(state: GNewsState, now: float | None = None) -> dict:
                 pending.pop(k, None)
             pending.update(state.new_pending)
             if state.new_block is not None:
-                block = state.new_block
+                disk_until = float(block.get("until", 0) or 0)
+                loaded_until = float(state.block.get("until", 0) or 0)
+                if disk_until > loaded_until:
+                    # Another job wrote a hold after this one loaded: a clear, or a
+                    # shorter trip, from this job never erases it.
+                    if state.new_block and float(state.new_block.get("until", 0)) > disk_until:
+                        block = state.new_block
+                else:
+                    block = state.new_block
             n_res0, n_pen0 = len(resolved), len(pending)
             resolved = {k: v for k, v in resolved.items() if now - float(v[2]) <= RESOLVED_TTL_S}
             expired = {k for k, v in pending.items() if now - float(v.get("first_seen", now)) > PENDING_TTL_S}
             for k in expired:
                 pending.pop(k)
             doc = {"version": STATE_VERSION, "resolved": resolved, "pending": pending, "block": block}
+            # Temp files are only ever created under this lock, so any found
+            # now is a crashed writer's leftover.
+            for name in os.listdir(state.directory):
+                if name.startswith(".gnews_state."):
+                    try:
+                        os.unlink(os.path.join(state.directory, name))
+                    except OSError:
+                        pass
             fd, tmp = tempfile.mkstemp(prefix=".gnews_state.", dir=state.directory)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:

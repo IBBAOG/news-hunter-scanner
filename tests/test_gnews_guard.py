@@ -261,7 +261,8 @@ def test_an_allowlist_run_honours_the_hold_but_never_writes_the_state(monkeypatc
     monkeypatch.setattr(pipeline, "is_allowlist_run", lambda: True)
     dec.mode, dec.calls[:] = "ok", []
     res = _run()
-    assert dec.calls == [] and res["gnews_blocked"]["state"] == "held"
+    assert dec.calls == [], "an allowlist run honours the hold"
+    assert res["gnews_blocked"] is None, "but the block verdict is the full scan's (fix1 F1)"
     assert _state() == before
 
 
@@ -273,3 +274,219 @@ def test_a_plain_decode_failure_is_not_a_block(monkeypatch):
     assert res["gnews_blocked"] is None
     assert res["stage_stats"]["gnews_resolve"] == {"ok": 0, "total": 20}
     assert service._zero_yield_exit(res) == service.ZERO_YIELD_EXIT, "a broken decoder still trips"
+
+
+# -- review round 1 (fix1): F1-F6 ----------------------------------------------------
+
+def _write_state(doc):
+    d = gnews_guard.state_dir()
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, gnews_guard.STATE_FILE), "w", encoding="utf-8") as f:
+        json.dump(doc, f)
+
+
+def _be_items():
+    return [RawItem(url="https://brasilenergia.com.br/noticia/petrobras-1", title="Petrobras x", summary="",
+                    published_at=_NOW - timedelta(minutes=5),
+                    source_domain="brasilenergia.com.br", feed_domain="brasilenergia.com.br")]
+
+
+def test_f1_an_allowlist_run_is_not_red_for_a_hold_it_only_honours(monkeypatch):
+    _write_state({"version": 1, "resolved": {}, "pending": {},
+                  "block": {"until": time.time() + 900, "strikes": 1, "reason": "sorry"}})
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: _be_items() + _items(range(3)), dec, enriched)
+    monkeypatch.setattr(pipeline, "is_allowlist_run", lambda: True)
+    res = _run()
+    assert dec.calls == [], "the hold is still honoured"
+    assert res["gnews_blocked"] is None
+    assert service._zero_yield_exit(res) == 0
+
+
+def test_f1_an_allowlist_run_that_meets_429s_is_not_red_either(monkeypatch):
+    dec, enriched = Decoder("429"), []
+    _stubs(monkeypatch, lambda: _items(range(15)), dec, enriched)
+    monkeypatch.setattr(pipeline, "is_allowlist_run", lambda: True)
+    res = _run()
+    assert res["gnews_blocked"] is None and service._zero_yield_exit(res) != service.GNEWS_BLOCKED_EXIT
+    assert not os.path.exists(os.path.join(gnews_guard.state_dir(), gnews_guard.STATE_FILE))
+
+
+def test_f2_a_scan_whose_every_answer_was_a_429_trips_even_below_the_run(monkeypatch):
+    dec, enriched = Decoder("429"), []
+    _stubs(monkeypatch, lambda: _items(range(4)), dec, enriched)      # 4 < THROTTLE_RUN
+    res = _run()
+    assert res["gnews_blocked"]["state"] == "tripped" and "all 4" in res["gnews_blocked"]["reason"]
+    assert service._zero_yield_exit(res) == service.GNEWS_BLOCKED_EXIT
+    assert _state()["block"]["strikes"] == 1
+
+
+class _Alternating(Decoder):
+    """One success every `every` calls, 429 otherwise (a throttled IP letting some through)."""
+
+    def __init__(self, every):
+        super().__init__("ok")
+        self.every, self.n = every, 0
+
+    def __call__(self, url, interval=None):
+        with self._lock:
+            self.n += 1
+            n = self.n
+        if n % self.every == 0:
+            return super().__call__(url, interval)
+        with self._lock:
+            self.calls.append(url)
+        return {"status": False, "message": _429}
+
+
+def test_f2_one_success_in_four_still_trips_and_keeps_the_strikes(monkeypatch):
+    _write_state({"version": 1, "resolved": {}, "pending": {},
+                  "block": {"until": time.time() - 1, "strikes": 3, "reason": "sorry", "since": 1.0}})
+    monkeypatch.setattr(pipeline, "RESOLVE_WORKERS", 1)
+    dec, enriched = _Alternating(4), []
+    _stubs(monkeypatch, lambda: _items(range(16)), dec, enriched)
+    res = _run()
+    assert res["gnews_blocked"]["state"] == "tripped" and "against" in res["gnews_blocked"]["reason"]
+    st = _state()
+    assert st["block"]["strikes"] == 4 and st["block"]["minutes"] == 120
+
+
+def test_f2_a_scan_with_any_429_does_not_lift_a_lapsed_hold(monkeypatch):
+    _write_state({"version": 1, "resolved": {}, "pending": {},
+                  "block": {"until": time.time() - 1, "strikes": 2, "reason": "sorry", "since": 1.0}})
+    monkeypatch.setattr(pipeline, "RESOLVE_WORKERS", 1)
+    # Calls 1-4 answer 429, call 5 decodes: under the run of 5 and the share floor
+    # of 8, so no trip -- but not a clean scan either.
+    dec, enriched = _Alternating(5), []
+    _stubs(monkeypatch, lambda: _items(range(5)), dec, enriched)
+    res = _run()
+    assert res["gnews_blocked"] is None
+    assert _state()["block"]["strikes"] == 2, "only a scan without a single 429 lifts the hold"
+
+
+def test_f2_no_decoder_answer_at_all_does_not_lift_a_lapsed_hold(monkeypatch):
+    # M2: every wrapper is a cache hit, the decoder is never asked: ok == 0.
+    _write_state({"version": 1, "resolved": {f"CBM{i}": [f"https://{_DOM}/s{i}", _DOM, time.time()] for i in range(3)},
+                  "pending": {}, "block": {"until": time.time() - 1, "strikes": 2, "reason": "sorry", "since": 1.0}})
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: _items(range(3)), dec, enriched)
+    res = _run()
+    assert dec.calls == [] and res["gnews_blocked"] is None
+    assert _state()["block"]["strikes"] == 2
+
+
+@pytest.mark.parametrize("doc", [
+    {"version": 1, "resolved": {}, "pending": {}, "block": {"until": "soon"}},
+    {"version": 1, "resolved": {}, "pending": {"k": "x"}, "block": {}},
+    {"version": 1, "resolved": {"a": "b", "c": [1, 2]}, "pending": [], "block": []},
+    {"version": 1, "resolved": {}, "pending": {"k": {"url": 3}}, "block": {"until": 1e12, "strikes": "x"}},
+])
+def test_f3_a_type_skewed_state_file_is_repaired_not_fatal(monkeypatch, doc):
+    _write_state(doc)
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: _items(range(3)), dec, enriched)
+    res = _run()
+    assert not any(str(e).startswith("fatal:") for e in res["errors"]), res["errors"]
+    assert service._zero_yield_exit(res) == 0
+    st = _state()
+    assert st["pending"] == {} and st["block"] == {} and set(st["resolved"]) == {"CBM0", "CBM1", "CBM2"}
+
+
+def test_f4_a_concurrent_clear_or_unrelated_save_never_erases_a_fresh_hold():
+    lapsed = {"until": time.time() - 1, "strikes": 2, "reason": "429", "since": 1.0}
+    _write_state({"version": 1, "resolved": {}, "pending": {}, "block": lapsed})
+    a, b, c = gnews_guard.load(), gnews_guard.load(), gnews_guard.load()
+    fresh = a.trip("sorry", time.time())
+    gnews_guard.save(a)
+    b.clear_block()                                   # b decoded before the IP got blocked
+    gnews_guard.save(b)
+    assert _state()["block"]["until"] == pytest.approx(fresh["until"])
+    c.remember("https://news.google.com/rss/articles/Z", "https://z.com/1", "z.com", time.time())
+    gnews_guard.save(c)                               # M9: a save that does not touch the block
+    assert _state()["block"]["until"] == pytest.approx(fresh["until"])
+    assert _state()["block"]["strikes"] == 3
+
+
+def test_f4_a_later_trip_still_replaces_an_earlier_hold():
+    _write_state({"version": 1, "resolved": {}, "pending": {}, "block": {}})
+    a, b = gnews_guard.load(), gnews_guard.load()
+    a.trip("429", time.time())
+    gnews_guard.save(a)
+    longer = b.trip("sorry", time.time() + 600)
+    gnews_guard.save(b)
+    assert _state()["block"]["until"] == pytest.approx(longer["until"])
+
+
+def test_f5_only_requests_wording_is_a_429():
+    assert gnews_guard.classify_failure({"message": "Failed to fetch data attributes for CBM429x"}) == "failed"
+    assert gnews_guard.classify_failure({"message": "ts 1742917429 bad"}) == "failed"
+    assert gnews_guard.classify_failure({"message": _429}) == "throttled"
+    assert gnews_guard.classify_failure({"message": "HTTPError: Too Many Requests"}) == "throttled"
+    assert gnews_guard.classify_failure({"message": _SORRY}) == "sorry"
+
+
+def test_f6_the_annotation_escapes_percent_cr_and_lf(capsys):
+    res = {"errors": [], "stage_stats": {}, "gnews_blocked": {
+        "state": "tripped", "reason": "50% of answers\r\n::warning::injected", "until": 0}}
+    assert service._zero_yield_exit(res) == service.GNEWS_BLOCKED_EXIT
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("::")]
+    assert len(lines) == 1 and "50%25 of answers%0D%0A::warning::injected" in lines[0]
+
+
+def test_f6_a_crashed_writers_temp_file_is_swept_at_save():
+    d = gnews_guard.state_dir()
+    os.makedirs(d, exist_ok=True)
+    stale = os.path.join(d, ".gnews_state.dead1234")
+    open(stale, "w").close()
+    st = gnews_guard.load()
+    st.remember("https://news.google.com/rss/articles/A", "https://a.com/1", "a.com", time.time())
+    gnews_guard.save(st)
+    assert not os.path.exists(stale)
+
+
+def test_f6_save_writes_under_the_exclusive_lock(monkeypatch):
+    events = []
+
+    class FakeFcntl:
+        LOCK_EX, LOCK_UN = 2, 8
+
+        @staticmethod
+        def flock(fd, op):
+            events.append({2: "EX", 8: "UN"}[op])
+
+    real_replace = gnews_guard.os.replace
+    monkeypatch.setattr(gnews_guard, "fcntl", FakeFcntl)
+    monkeypatch.setattr(gnews_guard.os, "replace", lambda a, b: (events.append("replace"), real_replace(a, b)))
+    st = gnews_guard.load()
+    st.remember("https://news.google.com/rss/articles/A", "https://a.com/1", "a.com", time.time())
+    gnews_guard.save(st)
+    assert events == ["EX", "replace", "UN"]
+
+
+def test_f6_a_carried_over_wrapper_also_in_the_feed_is_decoded_once(monkeypatch):
+    # M8: the carried-over copy marks the url seen, so the feed's copy is skipped.
+    dec, enriched = Decoder("429"), []
+    _stubs(monkeypatch, lambda: _items(range(3)), dec, enriched)
+    _run()                                            # all 3 carried over (all-429 trip)
+    st = _state()
+    st["block"] = {}
+    _write_state(st)
+    dec.mode, dec.calls[:] = "ok", []
+    _run()                                            # the feed still lists the same 3
+    assert sorted(dec.calls) == sorted(f"https://news.google.com/rss/articles/CBM{i}?oc=5" for i in range(3))
+
+
+def test_f6_a_carried_over_wrapper_found_in_the_cache_leaves_the_queue(monkeypatch):
+    # M1: resolved meanwhile (cache) -> enriched from the cache AND dropped from pending.
+    now = time.time()
+    it = _items([7])[0]
+    _write_state({"version": 1, "resolved": {"CBM7": [f"https://{_DOM}/s7", _DOM, now]}, "block": {},
+                  "pending": {"CBM7": {"url": it.url, "title": it.title, "summary": "",
+                                       "published_at": it.published_at.isoformat(), "source_domain": _DOM,
+                                       "feed_domain": "news.google.com", "source_lang": None,
+                                       "matched": ["Petrobras"], "first_seen": now - 60, "tries": 1}}})
+    dec, enriched = Decoder("ok"), []
+    _stubs(monkeypatch, lambda: [], dec, enriched)
+    _run()
+    assert dec.calls == [] and enriched == [f"https://{_DOM}/s7"]
+    assert _state()["pending"] == {}

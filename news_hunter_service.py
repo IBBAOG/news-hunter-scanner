@@ -80,7 +80,10 @@ def _zero_yield_exit(result: dict) -> int:
         msg = f"{blocked.get('state')}: {blocked.get('reason')} (decoder held until {until})"
         log.error("GNEWS-BLOCKED Google News decoder blocked, %s", msg)
         # A workflow-command annotation: the run summary names the outage.
-        print(f"::error title=Google News decoder blocked::{msg}", flush=True)
+        # Workflow-command data escaping (%, CR, LF), or a newline in the
+        # reason would end the annotation and run the rest as a new command.
+        data = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error title=Google News decoder blocked::{data}", flush=True)
     if fatal:
         return FATAL_EXIT
     if blocked:
