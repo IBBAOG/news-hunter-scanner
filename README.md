@@ -5,9 +5,11 @@ Cron-driven scanner that sweeps ~60 Brazilian oil & gas news sources every
 table (`news_articles`).
 
 Reads the keyword search set from `news_hunter_keywords` (union of every
-authenticated user's personal list). The SectorData dashboard at
-`ibbaoilandgasdata.vercel.app/news-hunter` reads the same `news_articles`
-table with row-level security applied per user.
+authenticated user's personal list), as the distinct `(keyword, match_type)`
+pairs returned by the `get_nh_scanner_keyword_pairs` RPC; the full-table read
+is kept only as the fallback when that RPC errors or returns nothing. The
+SectorData dashboard at `ibbaoilandgasdata.vercel.app/news-hunter` reads the
+same `news_articles` table with row-level security applied per user.
 
 ## Architecture
 
