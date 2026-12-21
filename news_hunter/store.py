@@ -5,7 +5,8 @@ dedup e cache vem do Supabase:
 
   - news_articles.url (PRIMARY KEY)      -> dedupe automatico via UPSERT
   - news_hunter_default_keywords          -> keywords-padrao globais (com match_type)
-  - news_hunter_keywords (UNION de users) -> keywords per-user (com match_type)
+  - news_hunter_keywords (UNION de users) -> keywords per-user (com match_type),
+    via RPC get_nh_scanner_keyword_pairs (distinct pairs; table read = fallback)
 
 Mantemos as mesmas exports que pipeline.py importa para nao precisar
 refatorar a pipeline: Article, normalize_url, get_config, start_run,
@@ -403,6 +404,78 @@ def _fetch_default_keywords(sink) -> dict:
         return {}
 
 
+#: Per-user keyword pairs, read through a SECURITY DEFINER RPC that returns the
+#: DISTINCT (keyword, match_type) pairs across every user's list (ordered by
+#: keyword, match_type). The plain table read it replaces returns one row per
+#: user per keyword -- the whole table, every scan -- for the same set of pairs.
+USER_KEYWORD_PAIRS_RPC = "get_nh_scanner_keyword_pairs"
+
+#: Set the first time the RPC path fails in this process, so a process that
+#: calls get_config() repeatedly (service loop, diagnostics) warns about the
+#: fallback once instead of on every scan. Tests reset it.
+_user_rpc_fallback_logged = False
+
+
+def _log_user_rpc_fallback(reason: str) -> None:
+    global _user_rpc_fallback_logged
+    if _user_rpc_fallback_logged:
+        log.debug("%s -- per-user keywords via table read again", reason)
+        return
+    _user_rpc_fallback_logged = True
+    log.warning(
+        "%s -- falling back to the news_hunter_keywords table read "
+        "(logged once per process)",
+        reason,
+    )
+
+
+def _fetch_user_keyword_rows(sink) -> list:
+    """Per-user keyword rows: dicts with 'keyword' and (usually) 'match_type'.
+
+    Primary path: RPC get_nh_scanner_keyword_pairs(), one row per distinct
+    (keyword, match_type) pair. The caller's "exact wins" fold yields the same
+    keyword set and exact subset as folding the raw table rows, because the
+    fold only depends on which pairs exist, not on how often they repeat.
+
+    Fallback (RPC raises, e.g. PGRST202 while the function is rolled back, or
+    returns no rows / a non-list): the table read the scanner used before,
+    including its keyword-only retry for a schema without match_type. A
+    non-empty table cannot have zero distinct pairs, so an empty RPC answer is
+    re-checked against the table rather than trusted; when the table really is
+    empty that re-check is an empty response.
+
+    Raises when the table read fails too; get_config() logs that and continues
+    with the global defaults, exactly as before.
+    """
+    try:
+        res = sink.client.rpc(USER_KEYWORD_PAIRS_RPC).execute()
+        rows = res.data
+        if isinstance(rows, list) and rows:
+            log.info("per-user keywords loaded via RPC: %d pairs", len(rows))
+            return rows
+        _log_user_rpc_fallback(
+            f"{USER_KEYWORD_PAIRS_RPC} RPC returned no rows ({type(rows).__name__})"
+        )
+    except Exception as rpc_err:  # noqa: BLE001
+        _log_user_rpc_fallback(f"{USER_KEYWORD_PAIRS_RPC} RPC failed ({rpc_err})")
+
+    try:
+        res = sink.client.table("news_hunter_keywords").select(
+            "keyword, match_type"
+        ).execute()
+    except Exception as col_err:  # noqa: BLE001
+        # Likely column "match_type" does not exist if scanner deployed before
+        # the migration that added the column. Fall back to keyword-only SELECT.
+        log.info(
+            "select(keyword,match_type) failed (%s) -- falling back to select(keyword)",
+            col_err,
+        )
+        res = sink.client.table("news_hunter_keywords").select("keyword").execute()
+    rows = res.data or []
+    log.info("per-user keywords loaded via direct table: %d rows", len(rows))
+    return rows
+
+
 def get_config() -> dict:
     """Returns {'keywords': [...], 'exact_keywords': {...}, 'window_hours': 24}.
 
@@ -410,7 +483,9 @@ def get_config() -> dict:
       1. Global defaults from news_hunter_default_keywords (via RPC
          get_default_news_keywords_with_flags, with match_type per row).
       2. Per-user keywords from news_hunter_keywords (UNION of all users,
-         with match_type per row).
+         with match_type per row), read as the DISTINCT (keyword, match_type)
+         pairs of RPC get_nh_scanner_keyword_pairs; see
+         _fetch_user_keyword_rows for the table-read fallback.
 
     match_type aggregation rule: if the same keyword appears in multiple
     sources/users with different match_types, the result is promoted to
@@ -456,19 +531,7 @@ def get_config() -> dict:
 
     # --- Source 2: per-user keywords (UNION of all authenticated users) ---
     try:
-        try:
-            res = sink.client.table("news_hunter_keywords").select(
-                "keyword, match_type"
-            ).execute()
-        except Exception as col_err:  # noqa: BLE001
-            # Likely column "match_type" does not exist if scanner deployed before
-            # the migration that added the column. Fall back to keyword-only SELECT.
-            log.info(
-                "select(keyword,match_type) failed (%s) -- falling back to select(keyword)",
-                col_err,
-            )
-            res = sink.client.table("news_hunter_keywords").select("keyword").execute()
-        rows = res.data or []
+        rows = _fetch_user_keyword_rows(sink)
         for r in rows:
             kw = r.get("keyword")
             if not kw:
