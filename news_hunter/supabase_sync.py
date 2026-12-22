@@ -4,6 +4,15 @@ Integracao opcional: sem SUPABASE_URL + SUPABASE_SERVICE_KEY no ambiente, o
 scanner segue funcionando 100% em modo local (SQLite). Falhas de rede/auth
 tambem sao silenciosas — nunca derrubam o pipeline local.
 
+Two stores (news_hunter/db_clients.py): the sink holds `client`, the client of
+every `news_articles` read and write (A, the A1's PostgREST, when
+MARKET_DB_TARGET=vm; else B, Supabase), and `state_client`, always B (the
+keyword reads of store.get_config). Under the default target they are the SAME
+client, so nothing changes until the variable flips. Under vm a missing
+MARKET_DB_* variable raises DbConfigError from get_sink(): never a quiet
+fallback to B. After a fully successful push through A, the external-vantage
+check HC_DB_PUBLIC_WRITE_URL is pinged when set (02-host.md § 5).
+
 Bandwidth budget (Supabase free = 5 GB/mes):
 - So pushamos artigos NOVOS (flag `is_new` devolvido pelo upsert SQLite).
 - Atualizacoes de titulo/snippet em artigos ja persistidos nao re-pushamos
@@ -19,6 +28,8 @@ import threading
 import time
 from typing import TYPE_CHECKING
 from urllib.parse import quote
+
+from .db_clients import TARGET_VM, DbConfigError, describe, resolve
 
 if TYPE_CHECKING:
     from .date_credibility import StoredLookup
@@ -132,27 +143,91 @@ def _chunk_urls_for_query(urls: list[str]) -> list[list[str]]:
     return chunks
 
 
+#: healthchecks.io ping url of the check "SectorData A public write" (02-host.md
+#: § 5, external vantage): pinged after each fully successful push through A, so
+#: its silence means the Vercel -> VM path (rewrite, DNS, TLS, firewall, nginx)
+#: or the scanner is broken. A capability url: a secret, never logged.
+PUBLIC_WRITE_PING_ENV = "HC_DB_PUBLIC_WRITE_URL"
+PUBLIC_WRITE_PING_TIMEOUT = 5.0
+
+
+def _create_client(url: str, key: str, options=None):
+    """supabase-py's create_client, imported late (the scanner runs without it
+    in local mode) and in ONE place, so tests can see every client made."""
+    from supabase import create_client  # type: ignore[import-untyped]
+
+    if options is None:
+        return create_client(url, key)
+    return create_client(url, key, options=options)
+
+
+def _ping_public_write(url: str, rows: int) -> None:
+    """Fail-soft GET of the external-vantage check. Never raises, never logs the
+    url (requests puts it in its exception text, hence the type name only)."""
+    try:
+        import requests
+
+        r = requests.get(url, timeout=PUBLIC_WRITE_PING_TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        log.warning("public write ping failed (%s)", type(e).__name__)
+        return
+    if r.status_code >= 400:
+        log.warning("public write ping answered HTTP %d", r.status_code)
+        return
+    log.info("public write ping sent (%d rows upserted through A)", rows)
+
+
 class _SupabaseSink:
-    """Cliente Supabase lazy. Silencioso quando nao configurado."""
+    """Clientes lazy. Silencioso quando nao configurado (alvo padrao).
+
+    `client`: news_articles (A under MARKET_DB_TARGET=vm, else B).
+    `state_client`: the keyword reads, always B. The same object under the
+    default target. DbConfigError (vm misconfigured) propagates.
+    """
 
     def __init__(self) -> None:
         self.client = None
+        self.state_client = None
         self.table = "news_articles"
         self.lookup_client = None
-        url = os.environ.get("SUPABASE_URL", "").strip()
-        key = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+        self.store: str | None = None
+        self._ping_url = ""
+        targets = resolve()      # DbConfigError: vm without its variables
+        if targets.target == TARGET_VM:
+            self._init_two_stores(targets, describe(targets))
+            return
+        # Default target: B for everything, exactly as before the two-store split.
+        ep = targets.news
+        url, key = (ep.url, ep.key) if ep is not None else ("", "")
         self._url, self._key = url, key
         if not url or not key:
             log.info("Supabase desabilitado (SUPABASE_URL/SUPABASE_SERVICE_KEY ausentes)")
             return
         try:
-            from supabase import create_client  # type: ignore[import-untyped]
-            self.client = create_client(url, key)
+            self.client = _create_client(url, key)
+            self.state_client = self.client
+            self.store = "B"
             log.info("Supabase habilitado (target: %s)", url)
         except ImportError:
             log.warning("Pacote 'supabase' nao instalado — pip install supabase")
         except Exception as e:  # noqa: BLE001
             log.warning("Supabase init falhou: %s", e)
+
+    def _init_two_stores(self, targets, description: str) -> None:
+        """MARKET_DB_TARGET=vm: news_articles on A, keywords on B. A client that
+        cannot be built is a configuration error, not a disabled sink."""
+        news, state = targets.news, targets.state
+        self._url, self._key = news.url, news.key
+        try:
+            self.client = _create_client(news.url, news.key)
+            self.state_client = _create_client(state.url, state.key)
+        except Exception as e:  # noqa: BLE001
+            raise DbConfigError(
+                f"MARKET_DB_TARGET=vm: could not build the clients ({type(e).__name__}: {e})"
+            ) from e
+        self.store = news.store
+        self._ping_url = os.environ.get(PUBLIC_WRITE_PING_ENV, "").strip()
+        log.info("two stores: %s", description)
 
     def _existing_published_at(self, urls: list[str]) -> dict[str, str] | None:
         """Le published_at das linhas que JA existem. None se a consulta falhar.
@@ -193,9 +268,9 @@ class _SupabaseSink:
         url, key = getattr(self, "_url", ""), getattr(self, "_key", "")
         if url and key and self.client is not None:
             try:
-                from supabase import ClientOptions, create_client  # type: ignore[import-untyped]
+                from supabase import ClientOptions  # type: ignore[import-untyped]
 
-                lc = create_client(url, key, options=ClientOptions(
+                lc = _create_client(url, key, options=ClientOptions(
                     postgrest_client_timeout=LOOKUP_REQUEST_TIMEOUT))
             except Exception as e:  # noqa: BLE001
                 log.warning("cliente de lookup (timeout curto) falhou, uso o compartilhado: %s", e)
@@ -478,6 +553,11 @@ class _SupabaseSink:
                 "(snippet gravado preservado)",
                 n_snippet_protected,
             )
+        # External vantage (02-host.md § 5): only a push that went through A
+        # whole (an early `return total` above never gets here) and wrote rows.
+        ping_url = getattr(self, "_ping_url", "")
+        if total and ping_url and getattr(self, "store", None) == "A":
+            _ping_public_write(ping_url, total)
         return total
 
 
@@ -664,15 +744,26 @@ def urls_with_snippet(urls: list[str]) -> set[str] | None:
 
 
 def get_sink() -> _SupabaseSink:
-    """Singleton: inicializa o cliente na primeira chamada."""
+    """Singleton: inicializa o cliente na primeira chamada.
+
+    A DbConfigError (MARKET_DB_TARGET=vm without its variables) is not cached:
+    every call raises it again, so no caller ever gets a half-built sink.
+    """
     global _sink, _tried_init
     if _sink is not None:
         return _sink
     with _lock:
-        if _sink is None and not _tried_init:
-            _tried_init = True
+        if _sink is None:
             _sink = _SupabaseSink()
-    return _sink  # type: ignore[return-value]
+            _tried_init = True
+    return _sink
+
+
+def reset_sink() -> None:
+    """Forget the singleton (tests; a long-lived process after an env change)."""
+    global _sink, _tried_init
+    with _lock:
+        _sink, _tried_init = None, False
 
 
 def push_new(articles: list["Article"]) -> int:

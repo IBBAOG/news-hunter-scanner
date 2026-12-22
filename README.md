@@ -38,6 +38,36 @@ Required repository secrets (set under **Settings → Secrets → Actions**):
 - `SUPABASE_URL` — `https://<project>.supabase.co`
 - `SUPABASE_SERVICE_KEY` — Supabase service role key
 
+### Two stores: `news_articles` on the SectorData A1 (`MARKET_DB_TARGET`)
+
+SectorData is moving its market data, `news_articles` included, from Supabase
+(B) to its own Postgres 17 + PostgREST on the Oracle A1 (A); design in
+IBBAOG/SectorData `docs/supabase/vm-selfhost/02-host.md` § 4.4 and § 5.
+`news_hunter/db_clients.py` decides where each kind of traffic goes:
+
+| `MARKET_DB_TARGET` | `news_articles` (scan push, lookups, maintenance scripts) | keywords (`get_config`) |
+|---|---|---|
+| unset or `supabase` | B, the same single client as before | B |
+| `vm` | A: `MARKET_DB_URL` + `MARKET_DB_NEWS_KEY` | B |
+
+- Repository **variables**: `MARKET_DB_TARGET`, `MARKET_DB_URL` (the base url
+  `https://oilandgasdata.vercel.app/db`, never with `/rest/v1`: supabase-py
+  appends it). Repository **secret**: `MARKET_DB_NEWS_KEY`, a JWT of A's
+  dedicated `news_writer` role (SELECT/INSERT/UPDATE on `news_articles`), never
+  A's service key. Optional secret `HC_DB_PUBLIC_WRITE_URL` (scan.yml only):
+  the healthchecks.io check "SectorData A public write", pinged after each fully
+  successful push through A; its silence means the Vercel → A1 path or the scan
+  is broken.
+- `vm` with a missing or malformed variable is a configuration error: the scan
+  exits `2` before fetching anything and `get_sink()` raises `DbConfigError`;
+  it never falls back to Supabase (a write meant for A must not land in B), and
+  never to the hardcoded keywords (B stays required for them).
+- The 7 workflows that touch `news_articles` pass the three variables on every
+  database step (`tests/test_workflows.py` pins them);
+  `refresh_brasil_energia_cookie.yml` (`clipping_cookies`) stays on B only.
+- `dedupe_canonical_urls` and `purge_keyword_sense_exclusions --apply` DELETE
+  rows: under `vm` they need DELETE on `news_articles` for the key they run with.
+
 Manual run: **Actions → News Hunter scan → Run workflow**.
 
 Dependencies in `requirements.txt` are pinned to exact versions. An unpinned
@@ -1078,7 +1108,7 @@ precisely because a dropped query there is total data loss for that language.
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env         # fill in SUPABASE_URL / SUPABASE_SERVICE_KEY
+cp .env.example .env         # fill in SUPABASE_URL / SUPABASE_SERVICE_KEY (MARKET_DB_* stays unset)
 python news_hunter_service.py --once    # one scan
 python news_hunter_service.py           # daemon loop (SCAN_INTERVAL_SECONDS=30)
 ```

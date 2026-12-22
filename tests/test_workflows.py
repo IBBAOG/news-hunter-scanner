@@ -146,3 +146,46 @@ def test_scan_yml_is_one_ephemeral_job_that_skips_brasil_energia():
     env = next(s["env"] for s in wf["jobs"]["scan"]["steps"] if "news_hunter_service.py" in s.get("run", ""))
     assert env["SCAN_SKIP_SOURCES"] == "brasil_energia"
     assert env["NEWS_HUNTER_GNEWS_GUARD"] == "ephemeral"
+
+
+#: Every workflow that reads or writes news_articles (SectorData docs/supabase/vm-selfhost/
+#: 02-host.md § 4.4): each step carrying the Supabase pair also carries the news_articles
+#: store switch (news_hunter/db_clients.py). refresh_brasil_energia_cookie.yml writes
+#: clipping_cookies and stays on Supabase only.
+NEWS_ARTICLES_WORKFLOWS = {
+    "scan.yml", "backfill_snippets.yml", "dedupe_canonical_urls.yml", "repair_foreign_titles.yml",
+    "purge_keyword_sense_exclusions.yml", "measure_source.yml", "diagnose_date_credibility.yml",
+}
+#: The target and the url are repository VARIABLES; the news_writer JWT is a SECRET.
+MARKET_DB_ENV = {
+    "MARKET_DB_TARGET": "${{ vars.MARKET_DB_TARGET }}",
+    "MARKET_DB_URL": "${{ vars.MARKET_DB_URL }}",
+    "MARKET_DB_NEWS_KEY": "${{ secrets.MARKET_DB_NEWS_KEY }}",
+}
+PUBLIC_WRITE_PING = {"HC_DB_PUBLIC_WRITE_URL": "${{ secrets.HC_DB_PUBLIC_WRITE_URL }}"}
+
+
+def _step_envs():
+    for path in WORKFLOWS:
+        for job_id, job in _load(path)["jobs"].items():
+            for i, step in enumerate(job["steps"]):
+                yield path.name, f"{path.name}:{job_id}:step{i}", step.get("env") or {}
+
+
+def test_news_articles_workflows_carry_the_store_switch_on_every_database_step():
+    touched = set()
+    for name, where, env in _step_envs():
+        if "SUPABASE_SERVICE_KEY" in env and name != "refresh_brasil_energia_cookie.yml":
+            touched.add(name)
+            assert {k: env.get(k) for k in MARKET_DB_ENV} == MARKET_DB_ENV, where
+        elif any(k.startswith("MARKET_DB_") for k in env):
+            raise AssertionError(f"MARKET_DB_* on a step without the Supabase pair: {where}")
+    assert touched == NEWS_ARTICLES_WORKFLOWS
+    for path in WORKFLOWS:   # nowhere else either (workflow- or job-level env)
+        assert ("MARKET_DB_" in path.read_text(encoding="utf-8")) == (path.name in NEWS_ARTICLES_WORKFLOWS), path.name
+
+
+def test_only_the_scan_pings_the_public_write_check():
+    carriers = [(name, env) for name, _w, env in _step_envs() if "HC_DB_PUBLIC_WRITE_URL" in env]
+    assert [name for name, _ in carriers] == ["scan.yml"]
+    assert {k: carriers[0][1][k] for k in PUBLIC_WRITE_PING} == PUBLIC_WRITE_PING

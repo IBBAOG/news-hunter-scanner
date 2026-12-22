@@ -64,8 +64,13 @@ class _Client:
 
 
 class _Sink:
+    """The real sink under the default MARKET_DB_TARGET: the keyword reads use
+    `state_client`, the same client as `client` (the two-store routing itself is
+    pinned in test_two_stores.py)."""
+
     def __init__(self, client):
         self.client = client
+        self.state_client = client
 
 
 class _PGRST202(Exception):

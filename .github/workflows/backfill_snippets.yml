@@ -70,6 +70,12 @@ jobs:
       - env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          # news_articles store (news_hunter/db_clients.py): MARKET_DB_TARGET unset or
+          # 'supabase' = Supabase as above; 'vm' = the A1 through MARKET_DB_URL with the
+          # news_writer JWT. Keywords stay on Supabase either way.
+          MARKET_DB_TARGET: ${{ vars.MARKET_DB_TARGET }}
+          MARKET_DB_URL: ${{ vars.MARKET_DB_URL }}
+          MARKET_DB_NEWS_KEY: ${{ secrets.MARKET_DB_NEWS_KEY }}
           HOURS: ${{ inputs.hours || '168' }}
           LIMIT: ${{ inputs.limit || '400' }}
           DOMAIN: ${{ inputs.domain }}

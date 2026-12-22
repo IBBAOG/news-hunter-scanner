@@ -84,7 +84,7 @@ def _keyword_provenance(keywords: list[str], exact: set[str]) -> str:
     """LIVE (from Supabase) vs FALLBACK (config.DEFAULT_KEYWORDS)."""
     from news_hunter import supabase_sync
 
-    if supabase_sync.get_sink().client is None:
+    if supabase_sync.get_sink().state_client is None:   # keywords: always B
         return "FALLBACK (no Supabase client — SUPABASE_URL/SERVICE_KEY missing)"
     if set(keywords) == set(DEFAULT_KEYWORDS) and not exact:
         return "FALLBACK (Supabase reachable but every keyword source came back empty)"

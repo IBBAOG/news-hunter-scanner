@@ -120,7 +120,7 @@ def _keywords() -> tuple[list[str], set[str], str]:
     cfg = get_config()
     keywords: list[str] = cfg["keywords"]
     exact: set[str] = set(cfg.get("exact_keywords") or set())
-    if supabase_sync.get_sink().client is None:
+    if supabase_sync.get_sink().state_client is None:   # keywords: always B
         prov = "FALLBACK (no Supabase client)"
     elif set(keywords) == set(DEFAULT_KEYWORDS) and not exact:
         prov = "FALLBACK (keyword sources empty)"
