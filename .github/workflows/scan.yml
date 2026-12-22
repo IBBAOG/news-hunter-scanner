@@ -37,6 +37,12 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          # news_articles store switch, unset = Supabase: README "Two stores"
+          MARKET_DB_TARGET: ${{ vars.MARKET_DB_TARGET }}
+          MARKET_DB_URL: ${{ vars.MARKET_DB_URL }}
+          MARKET_DB_NEWS_KEY: ${{ secrets.MARKET_DB_NEWS_KEY }}
+          # pinged after each push through A (unused on Supabase): README "Two stores"
+          HC_DB_PUBLIC_WRITE_URL: ${{ secrets.HC_DB_PUBLIC_WRITE_URL }}
           BRASIL_ENERGIA_USER: ${{ secrets.BRASIL_ENERGIA_USER }}
           BRASIL_ENERGIA_PASS: ${{ secrets.BRASIL_ENERGIA_PASS }}
           # A fresh runner and IP per run: no Google News guard state, pacing or

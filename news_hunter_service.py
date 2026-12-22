@@ -127,6 +127,17 @@ def main() -> int:
         log.error("SUPABASE_URL / SUPABASE_SERVICE_KEY ausentes — abortando")
         return 2
 
+    # MARKET_DB_TARGET=vm without MARKET_DB_URL / MARKET_DB_NEWS_KEY (or a bad
+    # MARKET_DB_TARGET value) is a configuration error, before anything is
+    # fetched, never a quiet fallback to Supabase (news_hunter/db_clients.py).
+    from news_hunter.db_clients import DbConfigError, resolve
+
+    try:
+        resolve()
+    except DbConfigError as e:
+        log.error("database target misconfigured: %s", e)
+        return 2
+
     # SCAN_ONLY_SOURCES / SCAN_SKIP_SOURCES naming no registered source is a
     # configuration error, not a quiet scan (news_hunter/source_filter.py).
     from news_hunter.source_filter import SourceFilterError, describe

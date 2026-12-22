@@ -4,6 +4,15 @@ Integracao opcional: sem SUPABASE_URL + SUPABASE_SERVICE_KEY no ambiente, o
 scanner segue funcionando 100% em modo local (SQLite). Falhas de rede/auth
 tambem sao silenciosas — nunca derrubam o pipeline local.
 
+Two stores (news_hunter/db_clients.py): the sink holds `client`, the client of
+every `news_articles` read and write (A, the A1's PostgREST, when
+MARKET_DB_TARGET=vm; else B, Supabase), and `state_client`, always B (the
+keyword reads of store.get_config). Under the default target they are the SAME
+client, so nothing changes until the variable flips. Under vm a missing
+MARKET_DB_* variable raises DbConfigError from get_sink(): never a quiet
+fallback to B. After a fully successful push through A, the external-vantage
+check HC_DB_PUBLIC_WRITE_URL is pinged when set (02-host.md § 5).
+
 Bandwidth budget (Supabase free = 5 GB/mes):
 - So pushamos artigos NOVOS (flag `is_new` devolvido pelo upsert SQLite).
 - Atualizacoes de titulo/snippet em artigos ja persistidos nao re-pushamos
@@ -20,6 +29,8 @@ import time
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from .db_clients import TARGET_VM, DbConfigError, describe, resolve
+
 if TYPE_CHECKING:
     from .date_credibility import StoredLookup
     from .store import Article
@@ -32,7 +43,6 @@ MAX_BATCH = 100
 
 _lock = threading.Lock()
 _sink: "_SupabaseSink | None" = None
-_tried_init = False
 
 
 # Um `url=in.(...)` do PostgREST viaja na QUERY STRING, entao o limite real nao e
@@ -53,6 +63,20 @@ _tried_init = False
 # caber base + demais parametros + headers e sobrar folga se o gateway apertar.
 _MAX_QUERY_URL_CHARS = 12000
 _MAX_QUERY_URLS = 100
+# Database A (MARKET_DB_TARGET=vm) sits behind nginx on the A1, whose default
+# `large_client_header_buffers 4 8k` caps the REQUEST LINE at 8,192 bytes and
+# answers 414 past it. The budget above undercounts each url by 6 (the quotes
+# and the comma are percent-encoded too: %22..%22%2C), so a full 12,000 chunk
+# is a ~12.4-12.5 KB request line there. With 6,000 the widest request line is
+# ~6.4 KB (measured on the wire from the real supabase-py client, Latin and
+# Arabic urls, every in_ shape incl. dedupe's: tests/test_two_stores.py), and a
+# 414 still splits instead of failing (_lookup_rows). B keeps the budget above.
+_MAX_QUERY_URL_CHARS_A = 6000
+
+
+def query_url_budget(sink) -> int:
+    """The `url=in.(...)` budget of the store this sink's news_articles client talks to."""
+    return _MAX_QUERY_URL_CHARS_A if getattr(sink, "store", None) == "A" else _MAX_QUERY_URL_CHARS
 
 # The stored-date lookups of the date-credibility phase
 # (_SupabaseSink._existing_dates). A 4xx is about THIS query (a Cloudflare 400,
@@ -109,10 +133,13 @@ def _lookup_failure_kind(exc: BaseException) -> str:
     return "database"
 
 
-def _chunk_urls_for_query(urls: list[str]) -> list[list[str]]:
+def _chunk_urls_for_query(
+    urls: list[str], max_chars: int = _MAX_QUERY_URL_CHARS
+) -> list[list[str]]:
     """Divide urls em lotes que cabem numa query string do PostgREST.
 
-    Corta por comprimento PERCENT-ENCODED (ver _MAX_QUERY_URL_CHARS), com um teto
+    Corta por comprimento PERCENT-ENCODED (ver _MAX_QUERY_URL_CHARS; `max_chars`
+    = query_url_budget(sink) for the store being asked), com um teto
     de itens por lote por seguranca. Uma url sozinha maior que o orcamento ainda
     sai no seu proprio lote: e melhor tentar e falhar naquela do que descartar
     silenciosamente uma linha do lookup.
@@ -122,7 +149,7 @@ def _chunk_urls_for_query(urls: list[str]) -> list[list[str]]:
     size = 0
     for u in urls:
         cost = len(quote(u, safe="")) + 3  # aspas + virgula
-        if current and (size + cost > _MAX_QUERY_URL_CHARS or len(current) >= _MAX_QUERY_URLS):
+        if current and (size + cost > max_chars or len(current) >= _MAX_QUERY_URLS):
             chunks.append(current)
             current, size = [], 0
         current.append(u)
@@ -132,27 +159,123 @@ def _chunk_urls_for_query(urls: list[str]) -> list[list[str]]:
     return chunks
 
 
+def _lookup_rows(urls: list[str], max_chars: int, fetch, what: str) -> list[dict] | None:
+    """Rows of `fetch(chunk)` over every chunk of `urls`, or None (lookup failed).
+
+    A refusal about the QUERY (a 4xx: 414 from a request line over the gateway's
+    limit, the Supabase 400 of an over-long query) splits the chunk in half and
+    asks again, as _existing_dates does, so a mis-sized budget degrades into more
+    requests instead of every scan deferring its rows. Still None, exactly as
+    before the split existed: a database error (timeout, 5xx, transport), one
+    url refused on its own, or LOOKUP_FAILURE_BUDGET refused requests spent.
+    """
+    from collections import deque
+
+    rows: list[dict] = []
+    queue = deque(_chunk_urls_for_query(urls, max_chars))
+    refused = 0
+    while queue:
+        chunk = queue.popleft()
+        try:
+            rows.extend(fetch(chunk))
+        except Exception as e:  # noqa: BLE001
+            if (_lookup_failure_kind(e) == "query" and len(chunk) > 1
+                    and refused < LOOKUP_FAILURE_BUDGET):
+                refused += 1
+                log.warning("lookup de %s: consulta recusada (%d urls), divido em duas: %s",
+                            what, len(chunk), str(e)[:160])
+                mid = len(chunk) // 2
+                queue.appendleft(chunk[mid:])
+                queue.appendleft(chunk[:mid])
+                continue
+            log.warning("lookup de %s falhou (%d urls): %s", what, len(chunk), e)
+            return None
+    return rows
+
+
+#: healthchecks.io ping url of the check "SectorData A public write" (02-host.md
+#: § 5, external vantage): pinged after each fully successful push through A, so
+#: its silence means the Vercel -> VM path (rewrite, DNS, TLS, firewall, nginx)
+#: or the scanner is broken. A capability url: a secret, never logged.
+PUBLIC_WRITE_PING_ENV = "HC_DB_PUBLIC_WRITE_URL"
+PUBLIC_WRITE_PING_TIMEOUT = 5.0
+
+
+def _create_client(url: str, key: str, options=None):
+    """supabase-py's create_client, imported late (the scanner runs without it
+    in local mode) and in ONE place, so tests can see every client made."""
+    from supabase import create_client  # type: ignore[import-untyped]
+
+    return create_client(url, key, options=options)
+
+
+def _ping_public_write(url: str, rows: int) -> None:
+    """Fail-soft GET of the external-vantage check. Never raises, never logs the
+    url (requests puts it in its exception text, hence the type name only)."""
+    try:
+        import requests
+
+        r = requests.get(url, timeout=PUBLIC_WRITE_PING_TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        log.warning("public write ping failed (%s)", type(e).__name__)
+        return
+    if r.status_code >= 400:
+        log.warning("public write ping answered HTTP %d", r.status_code)
+        return
+    log.info("public write ping sent (%d rows upserted through A)", rows)
+
+
 class _SupabaseSink:
-    """Cliente Supabase lazy. Silencioso quando nao configurado."""
+    """Clientes lazy. Silencioso quando nao configurado (alvo padrao).
+
+    `client`: news_articles (A under MARKET_DB_TARGET=vm, else B).
+    `state_client`: the keyword reads, always B. The same object under the
+    default target. DbConfigError (vm misconfigured) propagates.
+    """
 
     def __init__(self) -> None:
         self.client = None
+        self.state_client = None
         self.table = "news_articles"
         self.lookup_client = None
-        url = os.environ.get("SUPABASE_URL", "").strip()
-        key = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+        self.store: str | None = None
+        self._ping_url = ""
+        targets = resolve()      # DbConfigError: vm without its variables
+        if targets.target == TARGET_VM:
+            self._init_two_stores(targets)
+            return
+        # Default target: B for everything, exactly as before the two-store split.
+        ep = targets.news
+        url, key = (ep.url, ep.key) if ep is not None else ("", "")
         self._url, self._key = url, key
         if not url or not key:
             log.info("Supabase desabilitado (SUPABASE_URL/SUPABASE_SERVICE_KEY ausentes)")
             return
         try:
-            from supabase import create_client  # type: ignore[import-untyped]
-            self.client = create_client(url, key)
+            self.client = _create_client(url, key)
+            self.state_client = self.client
+            self.store = "B"
             log.info("Supabase habilitado (target: %s)", url)
         except ImportError:
             log.warning("Pacote 'supabase' nao instalado — pip install supabase")
         except Exception as e:  # noqa: BLE001
             log.warning("Supabase init falhou: %s", e)
+
+    def _init_two_stores(self, targets) -> None:
+        """MARKET_DB_TARGET=vm: news_articles on A, keywords on B. A client that
+        cannot be built is a configuration error, not a disabled sink."""
+        news, state = targets.news, targets.state
+        self._url, self._key = news.url, news.key
+        try:
+            self.client = _create_client(news.url, news.key)
+            self.state_client = _create_client(state.url, state.key)
+        except Exception as e:  # noqa: BLE001
+            raise DbConfigError(
+                f"MARKET_DB_TARGET=vm: could not build the clients ({type(e).__name__}: {e})"
+            ) from e
+        self.store = news.store
+        self._ping_url = os.environ.get(PUBLIC_WRITE_PING_ENV, "").strip()
+        log.info("two stores: %s", describe(targets))
 
     def _existing_published_at(self, urls: list[str]) -> dict[str, str] | None:
         """Le published_at das linhas que JA existem. None se a consulta falhar.
@@ -162,22 +285,19 @@ class _SupabaseSink:
         """
         if self.client is None or not urls:
             return {}
+        rows = _lookup_rows(
+            urls, query_url_budget(self),
+            lambda chunk: self.client.table(self.table).select("url, published_at")
+            .in_("url", chunk).execute().data or [],
+            "published_at",
+        )
+        if rows is None:
+            return None
         out: dict[str, str] = {}
-        for chunk in _chunk_urls_for_query(urls):
-            try:
-                res = (
-                    self.client.table(self.table)
-                    .select("url, published_at")
-                    .in_("url", chunk)
-                    .execute()
-                )
-            except Exception as e:  # noqa: BLE001
-                log.warning("lookup de published_at falhou (%d urls): %s", len(chunk), e)
-                return None
-            for r in res.data or []:
-                url, pub = r.get("url"), r.get("published_at")
-                if url and pub:
-                    out[url] = pub
+        for r in rows:
+            url, pub = r.get("url"), r.get("published_at")
+            if url and pub:
+                out[url] = pub
         return out
 
     def _lookup_client(self):
@@ -193,9 +313,9 @@ class _SupabaseSink:
         url, key = getattr(self, "_url", ""), getattr(self, "_key", "")
         if url and key and self.client is not None:
             try:
-                from supabase import ClientOptions, create_client  # type: ignore[import-untyped]
+                from supabase import ClientOptions  # type: ignore[import-untyped]
 
-                lc = create_client(url, key, options=ClientOptions(
+                lc = _create_client(url, key, options=ClientOptions(
                     postgrest_client_timeout=LOOKUP_REQUEST_TIMEOUT))
             except Exception as e:  # noqa: BLE001
                 log.warning("cliente de lookup (timeout curto) falhou, uso o compartilhado: %s", e)
@@ -238,7 +358,7 @@ class _SupabaseSink:
             return out
         t0 = time.monotonic()
         budget = LOOKUP_FAILURE_BUDGET
-        queue = deque(_chunk_urls_for_query(urls))
+        queue = deque(_chunk_urls_for_query(urls, query_url_budget(self)))
 
         def _give_up(reason: str, chunk: list[str]) -> None:
             out.unavailable = reason
@@ -353,23 +473,16 @@ class _SupabaseSink:
         """
         if self.client is None or not urls:
             return {}
-        out: dict[str, dict] = {}
-        for chunk in _chunk_urls_for_query(urls):
-            try:
-                res = (
-                    self.client.table(self.table)
-                    .select("url, source_lang, title_original, title_en, snippet_en")
-                    .in_("url", chunk)
-                    .execute()
-                )
-            except Exception as e:  # noqa: BLE001
-                log.warning("lookup de traducoes falhou (%d urls): %s", len(chunk), e)
-                return None
-            for r in res.data or []:
-                u = r.get("url")
-                if u:
-                    out[u] = r
-        return out
+        rows = _lookup_rows(
+            urls, query_url_budget(self),
+            lambda chunk: self.client.table(self.table)
+            .select("url, source_lang, title_original, title_en, snippet_en")
+            .in_("url", chunk).execute().data or [],
+            "traducoes",
+        )
+        if rows is None:
+            return None
+        return {r["url"]: r for r in rows if r.get("url")}
 
     def _preserve_translations(
         self, articles: list["Article"]
@@ -478,6 +591,11 @@ class _SupabaseSink:
                 "(snippet gravado preservado)",
                 n_snippet_protected,
             )
+        # External vantage (02-host.md § 5): only a push that went through A
+        # whole (an early `return total` above never gets here) and wrote rows.
+        ping_url = getattr(self, "_ping_url", "")
+        if total and ping_url and getattr(self, "store", None) == "A":
+            _ping_public_write(ping_url, total)
         return total
 
 
@@ -643,36 +761,37 @@ def urls_with_snippet(urls: list[str]) -> set[str] | None:
     sink = get_sink()
     if sink.client is None or not urls:
         return set()
-    out: set[str] = set()
-    for chunk in _chunk_urls_for_query(urls):
-        try:
-            res = (
-                sink.client.table(sink.table)
-                .select("url")
-                .in_("url", chunk)
-                .neq("snippet", "")
-                .execute()
-            )
-        except Exception as e:  # noqa: BLE001
-            log.warning("lookup de snippets falhou (%d urls): %s", len(chunk), e)
-            return None
-        for r in res.data or []:
-            u = r.get("url")
-            if u:
-                out.add(u)
-    return out
+    rows = _lookup_rows(
+        urls, query_url_budget(sink),
+        lambda chunk: sink.client.table(sink.table).select("url")
+        .in_("url", chunk).neq("snippet", "").execute().data or [],
+        "snippets",
+    )
+    if rows is None:
+        return None
+    return {r["url"] for r in rows if r.get("url")}
 
 
 def get_sink() -> _SupabaseSink:
-    """Singleton: inicializa o cliente na primeira chamada."""
-    global _sink, _tried_init
+    """Singleton: inicializa o cliente na primeira chamada.
+
+    A DbConfigError (MARKET_DB_TARGET=vm without its variables) is not cached:
+    every call raises it again, so no caller ever gets a half-built sink.
+    """
+    global _sink
     if _sink is not None:
         return _sink
     with _lock:
-        if _sink is None and not _tried_init:
-            _tried_init = True
+        if _sink is None:
             _sink = _SupabaseSink()
-    return _sink  # type: ignore[return-value]
+    return _sink
+
+
+def reset_sink() -> None:
+    """Forget the singleton (tests; a long-lived process after an env change)."""
+    global _sink
+    with _lock:
+        _sink = None
 
 
 def push_new(articles: list["Article"]) -> int:

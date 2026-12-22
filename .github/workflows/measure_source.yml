@@ -111,3 +111,7 @@ jobs:
           LEDE: ${{ inputs.lede }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          # news_articles store switch, unset = Supabase: README "Two stores"
+          MARKET_DB_TARGET: ${{ vars.MARKET_DB_TARGET }}
+          MARKET_DB_URL: ${{ vars.MARKET_DB_URL }}
+          MARKET_DB_NEWS_KEY: ${{ secrets.MARKET_DB_NEWS_KEY }}

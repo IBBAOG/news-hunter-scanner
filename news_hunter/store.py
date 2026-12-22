@@ -8,6 +8,11 @@ dedup e cache vem do Supabase:
   - news_hunter_keywords (UNION de users) -> keywords per-user (com match_type),
     via RPC get_nh_scanner_keyword_pairs (distinct pairs; table read = fallback)
 
+Two stores (news_hunter/db_clients.py): the keyword reads below always use the
+sink's `state_client` (B, Supabase); news_articles goes through the sink's
+`client` (A when MARKET_DB_TARGET=vm). Under the default target both are the
+same client.
+
 Mantemos as mesmas exports que pipeline.py importa para nao precisar
 refatorar a pipeline: Article, normalize_url, get_config, start_run,
 finish_run, get_cached_snippets, upsert_articles.
@@ -367,11 +372,12 @@ def _fetch_default_keywords(sink) -> dict:
 
     Returns a dict mapping keyword -> match_type ('substring' | 'exact').
     Empty dict on any failure (caller merges with per-user keywords).
+    Always B (`sink.state_client`), whatever MARKET_DB_TARGET says.
     """
-    if sink.client is None:
+    if sink.state_client is None:
         return {}
     try:
-        res = sink.client.rpc("get_default_news_keywords_with_flags").execute()
+        res = sink.state_client.rpc("get_default_news_keywords_with_flags").execute()
         rows = res.data or []
         result: dict = {}
         for r in rows:
@@ -387,7 +393,7 @@ def _fetch_default_keywords(sink) -> dict:
             rpc_err,
         )
     try:
-        res = sink.client.table("news_hunter_default_keywords").select(
+        res = sink.state_client.table("news_hunter_default_keywords").select(
             "keyword, match_type"
         ).execute()
         rows = res.data or []
@@ -445,10 +451,10 @@ def _fetch_user_keyword_rows(sink) -> list:
     empty that re-check is an empty response.
 
     Raises when the table read fails too; get_config() logs that and continues
-    with the global defaults, exactly as before.
+    with the global defaults, exactly as before. Always B (`sink.state_client`).
     """
     try:
-        res = sink.client.rpc(USER_KEYWORD_PAIRS_RPC).execute()
+        res = sink.state_client.rpc(USER_KEYWORD_PAIRS_RPC).execute()
         rows = res.data
         if isinstance(rows, list) and rows:
             log.info("per-user keywords loaded via RPC: %d pairs", len(rows))
@@ -460,7 +466,7 @@ def _fetch_user_keyword_rows(sink) -> list:
         _log_user_rpc_fallback(f"{USER_KEYWORD_PAIRS_RPC} RPC failed ({rpc_err})")
 
     try:
-        res = sink.client.table("news_hunter_keywords").select(
+        res = sink.state_client.table("news_hunter_keywords").select(
             "keyword, match_type"
         ).execute()
     except Exception as col_err:  # noqa: BLE001
@@ -470,7 +476,7 @@ def _fetch_user_keyword_rows(sink) -> list:
             "select(keyword,match_type) failed (%s) -- falling back to select(keyword)",
             col_err,
         )
-        res = sink.client.table("news_hunter_keywords").select("keyword").execute()
+        res = sink.state_client.table("news_hunter_keywords").select("keyword").execute()
     rows = res.data or []
     log.info("per-user keywords loaded via direct table: %d rows", len(rows))
     return rows
@@ -511,7 +517,7 @@ def get_config() -> dict:
     omit accents.
     """
     sink = supabase_sync.get_sink()
-    if sink.client is None:
+    if sink.state_client is None:
         return {
             "keywords": list(DEFAULT_KEYWORDS),
             "exact_keywords": set(),

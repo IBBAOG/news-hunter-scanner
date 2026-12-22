@@ -299,4 +299,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from news_hunter.db_clients import run_cli
+
+    sys.exit(run_cli(main))
