@@ -37,14 +37,11 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-          # news_articles store (news_hunter/db_clients.py): MARKET_DB_TARGET unset or
-          # 'supabase' = Supabase as above; 'vm' = the A1 through MARKET_DB_URL with the
-          # news_writer JWT. Keywords stay on Supabase either way.
+          # news_articles store switch, unset = Supabase: README "Two stores"
           MARKET_DB_TARGET: ${{ vars.MARKET_DB_TARGET }}
           MARKET_DB_URL: ${{ vars.MARKET_DB_URL }}
           MARKET_DB_NEWS_KEY: ${{ secrets.MARKET_DB_NEWS_KEY }}
-          # External vantage (SectorData 02-host.md § 5): pinged after each push
-          # through the A1's public /db; unused while the target is Supabase.
+          # pinged after each push through A (unused on Supabase): README "Two stores"
           HC_DB_PUBLIC_WRITE_URL: ${{ secrets.HC_DB_PUBLIC_WRITE_URL }}
           BRASIL_ENERGIA_USER: ${{ secrets.BRASIL_ENERGIA_USER }}
           BRASIL_ENERGIA_PASS: ${{ secrets.BRASIL_ENERGIA_PASS }}

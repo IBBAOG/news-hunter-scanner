@@ -20,21 +20,31 @@ Environment:
                           client at all). "vm": news goes to A
     MARKET_DB_URL         A's base URL WITHOUT /rest/v1 (supabase-py appends it):
                           GitHub-hosted https://oilandgasdata.vercel.app/db, the VM's own jobs
-                          http://127.0.0.1:54321
-    MARKET_DB_NEWS_KEY    JWT of A's dedicated `news_writer` role (SELECT/INSERT/UPDATE on
-                          news_articles), never A's service_role key
+                          http://127.0.0.1:54321 (plain http only for 127.0.0.1, localhost, ::1)
+    MARKET_DB_NEWS_KEY    JWT of A's dedicated `news_writer` role (SELECT/INSERT/UPDATE/DELETE on
+                          news_articles, no TRUNCATE), never A's service_role key
 
 Same rule as SectorData's scripts/utils/db_clients.py: with MARKET_DB_TARGET=vm a missing or
 malformed MARKET_DB_* variable is an error (DbConfigError), never a quiet fallback to B, because
 a write meant for A must not land in B. Under vm, B is required too (the keyword set comes from
 B; without it the scan would match against config.DEFAULT_KEYWORDS while writing to A).
 Nothing here prints a key: Endpoint hides it from repr and no message carries a value.
+Scripts enter through run_cli(main): a DbConfigError ends them with exit 2 and its message,
+no traceback.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
+from urllib.parse import urlsplit
+
+log = logging.getLogger(__name__)
+
+#: Hosts MARKET_DB_URL may name over plain http (the VM's own jobs on loopback);
+#: anything else must be https (the JWT travels in a header).
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 TARGET_SUPABASE = "supabase"
 TARGET_VM = "vm"
@@ -55,10 +65,6 @@ class Endpoint:
     store: str                              # "A" (the A1) or "B" (Supabase)
     url: str                                # base URL handed to create_client (no /rest/v1)
     key: str = field(repr=False)
-
-    @property
-    def rest_url(self) -> str:
-        return f"{self.url.rstrip('/')}/rest/v1"
 
 
 @dataclass(frozen=True)
@@ -88,7 +94,17 @@ def market_target(env: Optional[Mapping[str, str]] = None) -> str:
 
 def _market_base_url(raw: str) -> str:
     url = raw.rstrip("/")
-    if not url.startswith(("http://", "https://")):
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        raise DbConfigError(f"{MARKET_URL_ENV} is not a valid URL") from None
+    if parts.scheme == "http":
+        if host not in LOOPBACK_HOSTS:
+            raise DbConfigError(
+                f"{MARKET_URL_ENV} must be https (plain http only for 127.0.0.1, localhost, ::1)"
+            )
+    elif parts.scheme != "https" or not host:
         raise DbConfigError(f"{MARKET_URL_ENV} must be an http(s) URL")
     if url.endswith("/rest/v1"):
         raise DbConfigError(
@@ -137,3 +153,16 @@ def describe(targets: Targets) -> str:
 
     return (f"target={targets.target}: news_articles -> {_one(targets.news)}; "
             f"keywords -> {_one(targets.state)}")
+
+
+def run_cli(main: Callable[[], int]) -> int:
+    """Entry point of a script that touches news_articles (`sys.exit(run_cli(main))`): the
+    target is resolved before main() runs, so a misconfigured one ends the script with exit 2
+    and the DbConfigError message before anything is fetched, never with a traceback (and the
+    same for a DbConfigError raised later from get_sink())."""
+    try:
+        resolve()
+        return main()
+    except DbConfigError as e:
+        log.error("database target misconfigured: %s", e)
+        return 2

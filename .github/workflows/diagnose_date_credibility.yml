@@ -85,9 +85,7 @@ jobs:
           VERBOSE: ${{ inputs.verbose && '-v' || '' }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-          # news_articles store (news_hunter/db_clients.py): MARKET_DB_TARGET unset or
-          # 'supabase' = Supabase as above; 'vm' = the A1 through MARKET_DB_URL with the
-          # news_writer JWT. Keywords stay on Supabase either way.
+          # news_articles store switch, unset = Supabase: README "Two stores"
           MARKET_DB_TARGET: ${{ vars.MARKET_DB_TARGET }}
           MARKET_DB_URL: ${{ vars.MARKET_DB_URL }}
           MARKET_DB_NEWS_KEY: ${{ secrets.MARKET_DB_NEWS_KEY }}

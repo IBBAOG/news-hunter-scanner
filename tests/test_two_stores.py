@@ -15,8 +15,13 @@ Pinned here:
   RPCs and tables go to B; a static check over news_hunter/ and scripts/ keeps every
   `.client.table(...)` on news_articles and every keyword read on `.state_client`;
 * the external-vantage ping: once after a fully successful push through A, never under the
-  default target, never after a failed upsert, never logging its url;
-* supabase-py really turns the /db base url into /db/rest/v1 (no network).
+  default target, never after a failed upsert (not even a partial one), never logging its url;
+* supabase-py really turns the /db base url into /db/rest/v1 (no network);
+* request lines on A: A's nginx caps the request line at 8 KB (414 past it); the real
+  supabase-py requests of every `url=in.(...)` shape stay under it with A's budget, and a
+  414 from a mock nginx splits the chunk instead of dropping rows;
+* plain http only to loopback; create_client called in exactly two places; every script
+  exits 2 on a misconfigured target without a traceback.
 """
 from __future__ import annotations
 
@@ -72,9 +77,12 @@ class _Query:
         return _call
 
     def execute(self):
-        self._client.calls.append((self.kind, self.name, tuple(self.ops)))
-        if self._client.fail_upsert and "upsert" in self.ops:
-            raise ConnectionError("upsert refused")
+        c = self._client
+        c.calls.append((self.kind, self.name, tuple(self.ops)))
+        if "upsert" in self.ops:
+            nth, c.upserts = c.upserts, c.upserts + 1
+            if c.fail_upsert or (c.fail_upsert_from is not None and nth >= c.fail_upsert_from):
+                raise ConnectionError("upsert refused")
         if self.kind == "rpc":
             return _Res([{"keyword": "Petrobras", "match_type": "exact"}])
         if self.payload is not None:
@@ -86,7 +94,9 @@ class _RecClient:
     def __init__(self, url, key, options):
         self.url, self.key, self.options = url, key, options
         self.calls: list[tuple] = []
-        self.fail_upsert = False
+        self.fail_upsert = False                  # every upsert fails
+        self.fail_upsert_from: int | None = None  # upserts from this 0-based index on fail
+        self.upserts = 0
 
     def table(self, name):
         return _Query(self, "table", name)
@@ -189,6 +199,8 @@ VM_BROKEN = {
     "blank A pair": dict(MARKET_DB_URL="   ", MARKET_DB_NEWS_KEY="  "),
     "url with /rest/v1": dict(MARKET_DB_URL=A_URL + "/rest/v1"),
     "url without scheme": dict(MARKET_DB_URL="oilandgasdata.vercel.app/db"),
+    "plain http to a public host": dict(MARKET_DB_URL="http://oilandgasdata.vercel.app/db"),
+    "plain http to a private address": dict(MARKET_DB_URL="http://10.0.0.5:54321"),
     "no Supabase for the keywords": dict(SUPABASE_SERVICE_KEY=""),
 }
 
@@ -398,3 +410,320 @@ def test_supabase_py_appends_rest_v1_to_the_db_base_url():
         A_URL + "/rest/v1/news_articles")
     headers = client.postgrest.session.headers
     assert headers["authorization"] == f"Bearer {A_KEY}" and headers["apikey"] == A_KEY
+
+
+def test_plain_http_is_accepted_only_for_loopback():
+    base = {"SUPABASE_URL": B_URL, "SUPABASE_SERVICE_KEY": B_KEY, "MARKET_DB_TARGET": "vm",
+            "MARKET_DB_NEWS_KEY": A_KEY}
+    for url in ("http://127.0.0.1:54321", "http://localhost:54321", "http://LOCALHOST:54321/",
+                "http://[::1]:54321", "https://oilandgasdata.vercel.app/db"):
+        assert db_clients.resolve({**base, "MARKET_DB_URL": url}).news.store == "A", url
+    for url in ("http://oilandgasdata.vercel.app/db", "http://127.0.0.2:54321",
+                "http://localhost.example.com", "ftp://127.0.0.1/db", "https://"):
+        with pytest.raises(DbConfigError):
+            db_clients.resolve({**base, "MARKET_DB_URL": url})
+
+
+# --------------------------------------------------------------------------- S1: partial push
+
+
+def test_no_ping_when_only_the_second_payload_fails(monkeypatch, made, pings):
+    """One chunk, two payloads (_split_on_snippet: with and without the snippet column); the
+    first upsert lands, the second fails. The push reports 1 and the check is NOT pinged: a
+    `break` instead of `return total` on the failure would fall through to the ping."""
+    _both(monkeypatch, "vm", HC_DB_PUBLIC_WRITE_URL=PING)
+    no_snippet = _article("https://pub.example/a4")
+    no_snippet.snippet = ""
+    supabase_sync.get_sink().client.fail_upsert_from = 1
+    assert store.upsert_articles([_article(), no_snippet]) == 1
+    assert supabase_sync.get_sink().client.upserts == 2
+    assert pings == []
+
+
+# --------------------------------------------------------------------------- B1: request lines on A
+
+#: nginx's default `large_client_header_buffers 4 8k`: a request line must fit one 8 KB buffer.
+NGINX_LINE_LIMIT = 8192
+
+
+def _latin_urls(n=400, seed=7):
+    import random
+
+    rnd = random.Random(seed)
+    words = ("petrobras anuncia reducao preco diesel distribuidoras gasolina refinaria "
+             "producao campo buzios pre-sal leilao anp exportacao petroleo bacia santos").split()
+    sites = ("www.valor.globo.com", "www.estadao.com.br", "g1.globo.com", "www.infomoney.com.br",
+             "epbr.com.br", "www.poder360.com.br", "oglobo.globo.com", "www1.folha.uol.com.br")
+    out = []
+    for i in range(n):
+        slug = "-".join(rnd.choice(words) for _ in range(rnd.randint(8, 22)))
+        out.append(f"https://{rnd.choice(sites)}/economia/2026/12/{i % 28 + 1:02d}/{slug}-{i}.ghtml")
+    return out
+
+
+def _arabic_urls(n=400, seed=11):
+    import random
+
+    rnd = random.Random(seed)
+    words = ("النفط", "أسعار", "أوبك", "الطاقة", "الغاز", "إنتاج", "برميل", "السعودية",
+             "أرامكو", "الخام", "مصفاة", "صادرات")
+    out = []
+    for i in range(n):
+        slug = "-".join(rnd.choice(words) for _ in range(rnd.randint(4, 12)))
+        out.append(f"https://www.alarabiya.net/aswaq/energy/2026/12/22/{slug}-{i}")
+    return out
+
+
+def _line(request) -> int:
+    """Bytes of an HTTP/1.1 request line: method, target as sent, version, CRLF."""
+    return len(request.method) + 1 + len(request.url.raw_path) + len(" HTTP/1.1\r\n")
+
+
+def _in_shapes(client, chunk):
+    """Every `url=in.(...)` request the scanner and its scripts send to news_articles."""
+    from scripts.dedupe_canonical_urls import FULL_COLS
+
+    t = lambda: client.table("news_articles")  # noqa: E731
+    return {
+        "published_at": t().select("url, published_at").in_("url", chunk),
+        "dates": t().select("url, published_at, created_at").in_("url", chunk),
+        "translations": t().select("url, source_lang, title_original, title_en, snippet_en")
+        .in_("url", chunk),
+        "snippets": t().select("url").in_("url", chunk).neq("snippet", ""),
+        "dedupe rows": t().select(FULL_COLS).in_("url", chunk),
+        "dedupe delete": t().delete().in_("url", chunk),
+    }
+
+
+def _widest_line(budget, urls):
+    """The longest request line the REAL supabase-py client puts on the wire for every
+    `url=in.(...)` shape over the chunks of `budget` (a recording transport answers [])."""
+    import httpx
+    from supabase import ClientOptions, create_client
+
+    lines: list[int] = []
+
+    def _record(request):
+        lines.append(_line(request))
+        return httpx.Response(200, content=b"[]", headers={"content-type": "application/json"})
+
+    client = create_client(A_URL, A_KEY, options=ClientOptions(
+        httpx_client=httpx.Client(transport=httpx.MockTransport(_record))))
+    for chunk in supabase_sync._chunk_urls_for_query(urls, budget):
+        for builder in _in_shapes(client, chunk).values():
+            builder.execute()
+    return max(lines)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("make", [_latin_urls, _arabic_urls], ids=["latin", "arabic"])
+def test_every_in_lookup_fits_nginx_request_line_on_a(make):
+    urls = make()
+    assert supabase_sync.query_url_budget(type("S", (), {"store": "A"})()) == \
+        supabase_sync._MAX_QUERY_URL_CHARS_A == 6000
+    widest = _widest_line(supabase_sync._MAX_QUERY_URL_CHARS_A, urls)
+    assert widest < NGINX_LINE_LIMIT, widest
+    # Supabase's budget, unchanged for B, would be refused by A's nginx: why A needs its own.
+    assert supabase_sync.query_url_budget(type("S", (), {"store": "B"})()) == 12000
+    assert _widest_line(supabase_sync._MAX_QUERY_URL_CHARS, urls) > NGINX_LINE_LIMIT
+
+
+def _mock_nginx(stored: list[str], seen: list[int]):
+    """httpx transport standing in for the A1: 414 HTML past nginx's request-line limit (the
+    exact body postgrest-py turns into APIError(code=414)), else the stored rows the
+    `url=in.(...)` filter names."""
+    import json
+
+    import httpx
+
+    def handler(request):
+        line = _line(request)
+        seen.append(line)
+        if line > NGINX_LINE_LIMIT:
+            return httpx.Response(414, html="<html><head><title>414 Request-URI Too Large"
+                                            "</title></head></html>")
+        flt = request.url.params.get("url", "")
+        rows = [{"url": u, "published_at": "2026-12-20T10:00:00+00:00",
+                 "created_at": "2026-12-20T10:05:00+00:00", "source_lang": "ar",
+                 "title_original": "t", "title_en": "T", "snippet_en": "S", "snippet": "s"}
+                for u in stored if f'"{u}"' in flt]
+        return httpx.Response(200, content=json.dumps(rows).encode(),
+                              headers={"content-type": "application/json"})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+def real_sink_behind_nginx(monkeypatch):
+    """A vm sink whose clients are REAL supabase-py clients talking to _mock_nginx."""
+    import httpx
+    from supabase import ClientOptions, create_client
+
+    urls = _arabic_urls(220) + _latin_urls(220)
+    stored = urls[::3]
+    seen: list[int] = []
+
+    def _factory(url, key, options=None):
+        opts = options or ClientOptions()
+        opts.httpx_client = httpx.Client(transport=_mock_nginx(stored, seen))
+        return create_client(url, key, options=opts)
+
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(supabase_sync, "_create_client", _factory)
+    _both(monkeypatch, "vm")
+    supabase_sync.reset_sink()
+    yield supabase_sync.get_sink(), urls, set(stored), seen
+    supabase_sync.reset_sink()
+
+
+def _all_lookups(sink, urls):
+    from scripts import dedupe_canonical_urls as dedupe
+
+    return {
+        "published_at": set(sink._existing_published_at(urls) or {}),
+        "translations": set(sink._existing_translations(urls) or {}),
+        "snippets": supabase_sync.urls_with_snippet(urls) or set(),
+        "dates": set(sink._existing_dates(urls).found),
+        "dedupe rows": set(dedupe._rows_for(sink, urls)),
+    }
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_lookups_through_the_real_client_never_hit_414_with_a_budget(real_sink_behind_nginx):
+    sink, urls, stored, seen = real_sink_behind_nginx
+    assert sink.store == "A"
+    got = _all_lookups(sink, urls)
+    assert all(v == stored for v in got.values()), {k: len(v) for k, v in got.items()}
+    assert seen and max(seen) <= NGINX_LINE_LIMIT
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_414_splits_the_chunk_instead_of_dropping_rows(real_sink_behind_nginx, monkeypatch, caplog):
+    """A mis-sized budget (Supabase's, on A): nginx answers 414 and every lookup still
+    returns every stored row, by splitting -- none answers None or drops a url."""
+    sink, urls, stored, seen = real_sink_behind_nginx
+    monkeypatch.setattr(supabase_sync, "_MAX_QUERY_URL_CHARS_A", supabase_sync._MAX_QUERY_URL_CHARS)
+    with caplog.at_level(logging.WARNING, logger="news_hunter.supabase_sync"):
+        got = _all_lookups(sink, urls)
+    assert any(line > NGINX_LINE_LIMIT for line in seen)          # 414s really happened
+    assert all(v == stored for v in got.values()), {k: len(v) for k, v in got.items()}
+    assert any("divido em duas" in r.getMessage() for r in caplog.records)
+
+
+class _Refusing:
+    """news_articles client whose select raises `exc` for any chunk containing `bad`."""
+
+    def __init__(self, exc, bad=None):
+        self.exc, self.bad, self.selects = exc, bad, 0
+
+    def table(self, _name):
+        outer = self
+
+        class _Q:
+            def select(self, _cols):
+                return self
+
+            def in_(self, _col, chunk):
+                self.chunk = list(chunk)
+                return self
+
+            def neq(self, *_a):
+                return self
+
+            def execute(self):
+                outer.selects += 1
+                if outer.bad is None or outer.bad in self.chunk:
+                    raise outer.exc
+                return _Res([{"url": u, "published_at": "2026-12-20T10:00:00+00:00"}
+                             for u in self.chunk])
+        return _Q()
+
+
+def _sink_with(client):
+    sink = supabase_sync._SupabaseSink.__new__(supabase_sync._SupabaseSink)
+    sink.client, sink.table, sink.store = client, "news_articles", "A"
+    return sink
+
+
+def test_one_url_refused_on_its_own_still_fails_the_lookup():
+    """Splitting never turns a refused url into "not stored" (that would re-stamp a date or
+    null a translation): the url isolated and still refused fails the whole lookup."""
+    from postgrest.exceptions import APIError
+
+    urls = _latin_urls(40)
+    client = _Refusing(APIError({"message": "x", "code": 414}), bad=urls[17])
+    assert _sink_with(client)._existing_published_at(urls) is None
+    assert client.selects <= 1 + 2 * 6                       # bisection, bounded
+
+
+def test_a_database_error_is_not_split():
+    from postgrest.exceptions import APIError
+
+    client = _Refusing(APIError({"message": "boom", "code": 503}))
+    assert _sink_with(client)._existing_published_at(_latin_urls(40)) is None
+    assert client.selects == 1
+
+
+# --------------------------------------------------------------------------- NIT 3: one door
+
+
+def _create_client_sites():
+    files = sorted((ROOT / "news_hunter").glob("*.py")) + sorted((ROOT / "scripts").glob("*.py"))
+    files.append(ROOT / "news_hunter_service.py")
+    for path in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        stack: list[str] = []
+
+        def visit(node):
+            is_fn = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            if is_fn:
+                stack.append(node.name)
+            if isinstance(node, ast.Call):
+                f = node.func
+                name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+                if name == "create_client":
+                    yield path.name, ".".join(stack)
+            for child in ast.iter_child_nodes(node):
+                yield from visit(child)
+            if is_fn:
+                stack.pop()
+
+        yield from visit(tree)
+
+
+def test_create_client_is_called_only_in_the_two_known_places():
+    sites = sorted(_create_client_sites())
+    assert ("supabase_sync.py", "_create_client") in sites
+    assert {f for f, _ in sites} == {"supabase_sync.py", "refresh_brasil_energia_cookie.py"}, sites
+    assert [s for s in sites if s[0] == "supabase_sync.py"] == [("supabase_sync.py", "_create_client")]
+
+
+# --------------------------------------------------------------------------- NIT 4: scripts exit 2
+
+
+SCRIPTS = ("backfill_snippets", "dedupe_canonical_urls", "repair_foreign_titles",
+           "purge_keyword_sense_exclusions", "measure_source", "diagnose_date_credibility")
+
+
+@pytest.mark.parametrize("script", SCRIPTS)
+def test_scripts_exit_2_without_a_traceback_on_a_misconfigured_target(script):
+    import os
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MARKET_DB_", "SUPABASE_"))}
+    env.update(SUPABASE_URL=B_URL, SUPABASE_SERVICE_KEY=B_KEY, MARKET_DB_TARGET="vm",
+               MARKET_DB_NEWS_KEY=A_KEY, PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8")
+    proc = subprocess.run([sys.executable, "-m", f"scripts.{script}"], cwd=ROOT, env=env,
+                          capture_output=True, text=True, encoding="utf-8", timeout=120)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 2, out
+    assert "database target misconfigured: MARKET_DB_TARGET=vm needs MARKET_DB_URL" in out, out
+    assert "Traceback" not in out and A_KEY not in out, out
+
+
+def test_run_cli_also_catches_a_late_config_error():
+    def _main():
+        raise DbConfigError("MARKET_DB_TARGET=vm needs MARKET_DB_URL")
+
+    assert db_clients.run_cli(_main) == 2

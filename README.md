@@ -52,21 +52,25 @@ IBBAOG/SectorData `docs/supabase/vm-selfhost/02-host.md` § 4.4 and § 5.
 
 - Repository **variables**: `MARKET_DB_TARGET`, `MARKET_DB_URL` (the base url
   `https://oilandgasdata.vercel.app/db`, never with `/rest/v1`: supabase-py
-  appends it). Repository **secret**: `MARKET_DB_NEWS_KEY`, a JWT of A's
-  dedicated `news_writer` role (SELECT/INSERT/UPDATE on `news_articles`), never
-  A's service key. Optional secret `HC_DB_PUBLIC_WRITE_URL` (scan.yml only):
+  appends it; plain `http://` only for 127.0.0.1, localhost or ::1). Repository
+  **secret**: `MARKET_DB_NEWS_KEY`, a JWT of A's dedicated `news_writer` role
+  (SELECT/INSERT/UPDATE/DELETE on `news_articles`, no TRUNCATE), never A's
+  service key. Optional secret `HC_DB_PUBLIC_WRITE_URL` (scan.yml only):
   the healthchecks.io check "SectorData A public write", pinged after each fully
   successful push through A; its silence means the Vercel → A1 path or the scan
   is broken.
 - `vm` with a missing or malformed variable is a configuration error: the scan
-  exits `2` before fetching anything and `get_sink()` raises `DbConfigError`;
-  it never falls back to Supabase (a write meant for A must not land in B), and
-  never to the hardcoded keywords (B stays required for them).
+  and every script (`db_clients.run_cli`) exit `2` with the `DbConfigError`
+  message before fetching anything, and `get_sink()` raises it; never a
+  fallback to Supabase (a write meant for A must not land in B), and never to
+  the hardcoded keywords (B stays required for them).
+- `url=in.(...)` lookups travel in the request line, which A's nginx caps at
+  8 KB (414 past it, against Supabase's ~25 KB): `query_url_budget()` sizes the
+  chunks per store (6,000 encoded chars on A, 12,000 on B), and every lookup
+  splits a chunk the gateway refuses with a 4xx instead of dropping its rows.
 - The 7 workflows that touch `news_articles` pass the three variables on every
   database step (`tests/test_workflows.py` pins them);
   `refresh_brasil_energia_cookie.yml` (`clipping_cookies`) stays on B only.
-- `dedupe_canonical_urls` and `purge_keyword_sense_exclusions --apply` DELETE
-  rows: under `vm` they need DELETE on `news_articles` for the key they run with.
 
 Manual run: **Actions → News Hunter scan → Run workflow**.
 

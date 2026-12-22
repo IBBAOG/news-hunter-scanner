@@ -37,7 +37,7 @@ import sys
 from collections import defaultdict
 
 from news_hunter.store import normalize_url
-from news_hunter.supabase_sync import _chunk_urls_for_query, get_sink
+from news_hunter.supabase_sync import _chunk_urls_for_query, _lookup_rows, get_sink, query_url_budget
 
 log = logging.getLogger("dedupe_canonical_urls")
 
@@ -134,15 +134,16 @@ def _all_urls(sink) -> list[str]:
 
 
 def _rows_for(sink, urls: list[str]) -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    for chunk in _chunk_urls_for_query(urls):
-        rows = (
-            sink.client.table(sink.table).select(FULL_COLS)
-            .in_("url", chunk).execute().data or []
-        )
-        for r in rows:
-            out[r["url"]] = r
-    return out
+    """Full rows per url; chunks sized for the store, a 4xx splits (supabase_sync._lookup_rows)."""
+    rows = _lookup_rows(
+        urls, query_url_budget(sink),
+        lambda chunk: sink.client.table(sink.table).select(FULL_COLS)
+        .in_("url", chunk).execute().data or [],
+        "full rows",
+    )
+    if rows is None:
+        raise RuntimeError(f"lookup of {len(urls)} urls failed (see the warning above)")
+    return {r["url"]: r for r in rows}
 
 
 def _is_pk_conflict(e: Exception) -> bool:
@@ -176,10 +177,10 @@ def _apply(sink, canon: str, keeper: dict, payload: dict, delete: list[str]) -> 
                     log.warning("fill of raced canonical %s failed: %s", canon, e2)
                     return "failed"
             delete = delete + [keeper["url"]]
-            for chunk in _chunk_urls_for_query(delete):
+            for chunk in _chunk_urls_for_query(delete, query_url_budget(sink)):
                 sink.client.table(t).delete().in_("url", chunk).execute()
             return "raced"
-    for chunk in _chunk_urls_for_query(delete):
+    for chunk in _chunk_urls_for_query(delete, query_url_budget(sink)):
         if chunk:
             sink.client.table(t).delete().in_("url", chunk).execute()
     return "ok"
@@ -246,4 +247,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from news_hunter.db_clients import run_cli
+
+    sys.exit(run_cli(main))
