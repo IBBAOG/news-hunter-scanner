@@ -60,12 +60,35 @@ FATAL_EXIT = 1
 GNEWS_BLOCKED_EXIT = 4
 
 
+def _report_direct_path(problem: str) -> None:
+    """The scan gave up the direct path to the market database (news_hunter/market_route.py).
+
+    Not an exit code: SectorData's pager tells failures apart by the STEP that failed, so a scan
+    red for this alone would hide a later one that saves nothing. `direct_path=down` goes to
+    $GITHUB_OUTPUT and scan.yml's second step fails on it; when the scan step itself fails, that
+    second step is skipped and the scan's own problem is the one named.
+    """
+    log.error("DIRECT-PATH the direct path to the market database was given up (%s): requests after that "
+              "were sent to Vercel's /db. Whether rows were saved is told by the save lines, not by this one",
+              problem)
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("direct_path=down\n")
+    except OSError as e:
+        log.error("DIRECT-PATH could not write $GITHUB_OUTPUT: %s", type(e).__name__)
+
+
 def _zero_yield_exit(result: dict) -> int:
     """0 when the scan is healthy. Otherwise one ERROR line per problem and:
     FATAL_EXIT when run_search recorded a `fatal:` error, else GNEWS_BLOCKED_EXIT
     when the Google News decoder was blocked, else ZERO_YIELD_EXIT when a
-    guarded stage tripped (see news_hunter/zero_yield.py).
+    guarded stage tripped (see news_hunter/zero_yield.py). A direct path to the
+    market database that was given up is reported apart: _report_direct_path.
     """
+    from news_hunter.supabase_sync import direct_path_problem
     from news_hunter.zero_yield import violations
 
     fatal = [e for e in result.get("errors") or [] if str(e).startswith("fatal:")]
@@ -87,11 +110,16 @@ def _zero_yield_exit(result: dict) -> int:
         # reason would end the annotation and run the rest as a new command.
         data = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         print(f"::error title=Google News decoder blocked::{data}", flush=True)
+    path_problem = direct_path_problem()
+    if path_problem:
+        _report_direct_path(path_problem)
     if fatal:
         return FATAL_EXIT
     if blocked:
         return GNEWS_BLOCKED_EXIT
-    return ZERO_YIELD_EXIT if tripped else 0
+    if tripped:
+        return ZERO_YIELD_EXIT
+    return 0
 
 
 def _run_once() -> int:

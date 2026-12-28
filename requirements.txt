@@ -17,6 +17,13 @@ googlenewsdecoder==0.1.7
 selectolax==0.4.13
 PySocks==1.7.1
 supabase==2.33.0
+# The transport under supabase-py, pinned: news_hunter/market_route.py builds requests and transports
+# with it and relies on what it logs. Versions of the scan runner on 2026-12-28 (run 52308589519).
+httpx==0.28.1
+httpcore==1.0.9
+h2==4.4.1
+hpack==4.2.0
+h11==0.16.0
 python-dotenv==1.2.4
 # Multilingual News Hunter (Wave B1) — free, no-key Google Translate backend for
 # Stage 3c (foreign headline/snippet -> English). Pinned: the runner installs

@@ -23,6 +23,9 @@ Environment:
                           http://127.0.0.1:54321 (plain http only for 127.0.0.1, localhost, ::1)
     MARKET_DB_NEWS_KEY    JWT of A's dedicated `news_writer` role (SELECT/INSERT/UPDATE/DELETE on
                           news_articles, no TRUNCATE), never A's service_role key
+    MARKET_DB_DIRECT_ORIGIN  optional SECRET, https://<edge name>/<32-char path secret>: requests to
+                          A go straight to the VM's edge and through MARKET_DB_URL only when that
+                          door does not open (news_hunter/market_route.py). Unset = MARKET_DB_URL only
 
 Same rule as SectorData's scripts/utils/db_clients.py: with MARKET_DB_TARGET=vm a missing or
 malformed MARKET_DB_* variable is an error (DbConfigError), never a quiet fallback to B, because
@@ -36,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 from urllib.parse import urlsplit
@@ -52,6 +56,10 @@ TARGET_VM = "vm"
 TARGET_ENV = "MARKET_DB_TARGET"
 MARKET_URL_ENV = "MARKET_DB_URL"
 NEWS_KEY_ENV = "MARKET_DB_NEWS_KEY"
+DIRECT_ORIGIN_ENV = "MARKET_DB_DIRECT_ORIGIN"
+#: https://<name>/<path secret>, the exact shape of SectorData's `install_edge.sh print-origin`.
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"     # SectorData scripts/infra/edge/edge_probe.py NAME_RE
+DIRECT_ORIGIN_RX = re.compile(rf"https://{_LABEL}(?:\.{_LABEL})+/[A-Za-z0-9]{{32}}")
 STATE_URL_ENV = "SUPABASE_URL"
 STATE_KEY_ENV = "SUPABASE_SERVICE_KEY"
 
@@ -65,6 +73,7 @@ class Endpoint:
     store: str                              # "A" (the A1) or "B" (Supabase)
     url: str                                # base URL handed to create_client (no /rest/v1)
     key: str = field(repr=False)
+    direct: str = field(default="", repr=False)   # A only: the edge origin, "" = url only
 
 
 @dataclass(frozen=True)
@@ -113,6 +122,17 @@ def _market_base_url(raw: str) -> str:
     return url
 
 
+def _direct_origin(raw: str) -> str:
+    """MARKET_DB_DIRECT_ORIGIN, or DbConfigError without its value (it holds a path secret)."""
+    origin = raw.rstrip("/")
+    if origin and not DIRECT_ORIGIN_RX.fullmatch(origin):
+        raise DbConfigError(
+            f"{DIRECT_ORIGIN_ENV} is malformed ({len(raw)} characters): want https://<name>/<32 letters "
+            "or digits>, without /rest/v1"
+        )
+    return origin
+
+
 def state_endpoint(env: Optional[Mapping[str, str]] = None) -> Optional[Endpoint]:
     """B, read exactly as the scanner always read it: stripped, no other validation.
     None when either variable is missing (the scanner's local mode)."""
@@ -143,13 +163,16 @@ def resolve(env: Optional[Mapping[str, str]] = None) -> Targets:
             f"{TARGET_ENV}=vm still reads the keywords from Supabase: "
             f"{STATE_URL_ENV} and {STATE_KEY_ENV} are required"
         )
-    return Targets(target, Endpoint("A", _market_base_url(url), key), state)
+    direct = _direct_origin(_env(env, DIRECT_ORIGIN_ENV))
+    return Targets(target, Endpoint("A", _market_base_url(url), key, direct), state)
 
 
 def describe(targets: Targets) -> str:
     """One log line naming where each kind of traffic goes (URLs only, never a key)."""
     def _one(ep: Optional[Endpoint]) -> str:
-        return "none (local mode)" if ep is None else f"{ep.store} {ep.url}"
+        if ep is None:
+            return "none (local mode)"
+        return f"{ep.store} {ep.url}" + (" (direct path first)" if ep.direct else "")
 
     return (f"target={targets.target}: news_articles -> {_one(targets.news)}; "
             f"keywords -> {_one(targets.state)}")

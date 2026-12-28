@@ -185,6 +185,28 @@ def test_news_articles_workflows_carry_the_store_switch_on_every_database_step()
         assert ("MARKET_DB_" in path.read_text(encoding="utf-8")) == (path.name in NEWS_ARTICLES_WORKFLOWS), path.name
 
 
+def test_only_the_scan_step_gets_the_direct_origin():
+    """It holds the edge's path secret (news_hunter/market_route.py): a secret, never a variable, and
+    in no other workflow, whose manual inputs and scripts are more ways for it to leak."""
+    carriers = [(where, env) for _n, where, env in _step_envs() if "MARKET_DB_DIRECT_ORIGIN" in env]
+    assert [where for where, _ in carriers] == ["scan.yml:scan:step3"]
+    assert carriers[0][1]["MARKET_DB_DIRECT_ORIGIN"] == "${{ secrets.MARKET_DB_DIRECT_ORIGIN }}"
+    assert [p.name for p in WORKFLOWS if "DIRECT_ORIGIN" in p.read_text(encoding="utf-8")] == ["scan.yml"]
+
+
+def test_a_direct_path_that_is_down_fails_a_step_of_its_own_and_never_a_failed_scans():
+    """SectorData's pager re-pages when the failing step changes: "the scan depended on Vercel" and "the
+    scan saved nothing" must not be the same step. A red scan step skips the second one."""
+    steps = _load(ROOT / ".github" / "workflows" / "scan.yml")["jobs"]["scan"]["steps"]
+    scan = next(i for i, s in enumerate(steps) if "news_hunter_service.py" in s.get("run", ""))
+    assert steps[scan]["id"] == "scan" and "name" not in steps[scan], "the pager's history knows it as `Run python ...`"
+    assert not steps[scan].get("continue-on-error")
+    (signal,) = steps[scan + 1:]
+    assert signal["name"] == "Direct path to the market database"
+    assert signal["if"] == "steps.scan.outputs.direct_path == 'down'"      # no always()/failure(): implies success()
+    assert signal["run"].rstrip().endswith("exit 1") and "env" not in signal
+
+
 def test_only_the_scan_pings_the_public_write_check():
     carriers = [(name, env) for name, _w, env in _step_envs() if "HC_DB_PUBLIC_WRITE_URL" in env]
     assert [name for name, _ in carriers] == ["scan.yml"]

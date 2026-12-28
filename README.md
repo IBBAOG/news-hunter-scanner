@@ -58,7 +58,24 @@ IBBAOG/SectorData `docs/supabase/vm-selfhost/02-host.md` § 4.4 and § 5.
   service key. Optional secret `HC_DB_PUBLIC_WRITE_URL` (scan.yml only):
   the healthchecks.io check "SectorData A public write", pinged after each fully
   successful push through A; its silence means the Vercel → A1 path or the scan
-  is broken.
+  is broken. With the direct path below in use it proves that path, not Vercel's.
+- **Direct path** (`news_hunter/market_route.py`). `/db` is a Vercel rewrite:
+  when Vercel paused the site (2026-12-24 to 28) every write got a 503 and
+  3.5 days of scans saved nothing. With the repository **secret**
+  `MARKET_DB_DIRECT_ORIGIN` (`https://<edge name>/<path secret>`, what
+  SectorData's `install_edge.sh print-origin` prints), requests to A go
+  straight to the VM and take `/db` only when that door does not open: no
+  connection, an answer that is not PostgREST's, or a connection that broke
+  twice on one request (the first break is retried once, direct). A scan that
+  gave the direct path up keeps its own exit code and writes `direct_path=down`
+  to `$GITHUB_OUTPUT`; the second step of `scan.yml`, "Direct path to the market
+  database", is red on it, so SectorData's pager can tell it from a scan that
+  saves nothing. Unset = `/db` only. Only `scan.yml` gets the secret: the manual
+  workflows go through `/db`. The
+  origin never appears in a request url that httpx, postgrest or a log line can
+  see; never put it in a variable, an input or a command line. It is the same
+  secret Vercel uses: a rotation updates both (SectorData
+  `scripts/infra/README.md`, "Public edge").
 - `vm` with a missing or malformed variable is a configuration error: the scan
   and every script (`db_clients.run_cli`) exit `2` with the `DbConfigError`
   message before fetching anything, and `get_sink()` raises it; never a
@@ -68,8 +85,9 @@ IBBAOG/SectorData `docs/supabase/vm-selfhost/02-host.md` § 4.4 and § 5.
   8 KB (414 past it, against Supabase's ~25 KB): `query_url_budget()` sizes the
   chunks per store (6,000 encoded chars on A, 12,000 on B), and every lookup
   splits a chunk the gateway refuses with a 4xx instead of dropping its rows.
-- The 7 workflows that touch `news_articles` pass the three variables on every
-  database step (`tests/test_workflows.py` pins them);
+- The 7 workflows that touch `news_articles` pass the two variables and the key
+  on every database step, `scan.yml` also the direct origin
+  (`tests/test_workflows.py` pins them);
   `refresh_brasil_energia_cookie.yml` (`clipping_cookies`) stays on B only.
 
 Manual run: **Actions → News Hunter scan → Run workflow**.
