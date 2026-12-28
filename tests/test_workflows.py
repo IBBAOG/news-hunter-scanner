@@ -156,11 +156,13 @@ NEWS_ARTICLES_WORKFLOWS = {
     "scan.yml", "backfill_snippets.yml", "dedupe_canonical_urls.yml", "repair_foreign_titles.yml",
     "purge_keyword_sense_exclusions.yml", "measure_source.yml", "diagnose_date_credibility.yml",
 }
-#: The target and the url are repository VARIABLES; the news_writer JWT is a SECRET.
+#: The target and the url are repository VARIABLES; the news_writer JWT and the edge origin are SECRETS.
 MARKET_DB_ENV = {
     "MARKET_DB_TARGET": "${{ vars.MARKET_DB_TARGET }}",
     "MARKET_DB_URL": "${{ vars.MARKET_DB_URL }}",
     "MARKET_DB_NEWS_KEY": "${{ secrets.MARKET_DB_NEWS_KEY }}",
+    # holds the edge's path secret: never a variable (news_hunter/market_route.py)
+    "MARKET_DB_DIRECT_ORIGIN": "${{ secrets.MARKET_DB_DIRECT_ORIGIN }}",
 }
 PUBLIC_WRITE_PING = {"HC_DB_PUBLIC_WRITE_URL": "${{ secrets.HC_DB_PUBLIC_WRITE_URL }}"}
 

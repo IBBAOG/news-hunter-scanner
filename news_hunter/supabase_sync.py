@@ -91,6 +91,9 @@ LOOKUP_FAILURE_BUDGET = 20
 # lookups of a full scan (~375 urls, 4-5 chunks) took 1.6-1.9 s in all, so a
 # healthy chunk answers in well under a second.
 LOOKUP_REQUEST_TIMEOUT = 4.0
+# supabase-py's own default (DEFAULT_POSTGREST_CLIENT_TIMEOUT), restated because a client that
+# brings its own httpx client (market_route) does not get it.
+PUSH_REQUEST_TIMEOUT = 120.0
 # Wall clock of one lookup, ~8x a healthy one. Past it, the urls not asked yet
 # count as unanswered -- the pipeline then checks their pages as never seen.
 # Two lookups per scan: a sick database adds at most ~2 x (8 + 4) s to a scan
@@ -225,6 +228,15 @@ def _ping_public_write(url: str, rows: int) -> None:
     log.info("public write ping sent (%d rows upserted through A)", rows)
 
 
+def _routed_options(route, timeout: float):
+    """ClientOptions of a client whose requests take market_route's two paths."""
+    from supabase import ClientOptions  # type: ignore[import-untyped]
+
+    from .market_route import http_client
+
+    return ClientOptions(httpx_client=http_client(route, timeout))
+
+
 class _SupabaseSink:
     """Clientes lazy. Silencioso quando nao configurado (alvo padrao).
 
@@ -239,6 +251,7 @@ class _SupabaseSink:
         self.table = "news_articles"
         self.lookup_client = None
         self.store: str | None = None
+        self.route = None        # market_route.Route when A has a direct path
         self._ping_url = ""
         targets = resolve()      # DbConfigError: vm without its variables
         if targets.target == TARGET_VM:
@@ -267,7 +280,14 @@ class _SupabaseSink:
         news, state = targets.news, targets.state
         self._url, self._key = news.url, news.key
         try:
-            self.client = _create_client(news.url, news.key)
+            if news.direct:
+                from .market_route import Route
+
+                self.route = Route(news.direct, news.url)
+                self.client = _create_client(news.url, news.key,
+                                             options=_routed_options(self.route, PUSH_REQUEST_TIMEOUT))
+            else:
+                self.client = _create_client(news.url, news.key)
             self.state_client = _create_client(state.url, state.key)
         except Exception as e:  # noqa: BLE001
             raise DbConfigError(
@@ -312,11 +332,13 @@ class _SupabaseSink:
             return lc
         url, key = getattr(self, "_url", ""), getattr(self, "_key", "")
         if url and key and self.client is not None:
+            route = getattr(self, "route", None)
             try:
                 from supabase import ClientOptions  # type: ignore[import-untyped]
 
-                lc = _create_client(url, key, options=ClientOptions(
-                    postgrest_client_timeout=LOOKUP_REQUEST_TIMEOUT))
+                lc = _create_client(url, key, options=(
+                    _routed_options(route, LOOKUP_REQUEST_TIMEOUT) if route is not None
+                    else ClientOptions(postgrest_client_timeout=LOOKUP_REQUEST_TIMEOUT)))
             except Exception as e:  # noqa: BLE001
                 log.warning("cliente de lookup (timeout curto) falhou, uso o compartilhado: %s", e)
         self.lookup_client = lc or self.client
@@ -792,6 +814,17 @@ def reset_sink() -> None:
     global _sink
     with _lock:
         _sink = None
+
+
+def direct_path_problem() -> str | None:
+    """Why this process gave up the direct path to A (market_route), or None. Logs which path
+    the requests took. Never builds a sink: a scan that touched no database has no path."""
+    route = getattr(_sink, "route", None)
+    if route is None:
+        return None
+    log.info("market database paths: %d requests direct, %d through /db",
+             route.sent["direct"], route.sent["vercel"])
+    return route.down
 
 
 def push_new(articles: list["Article"]) -> int:

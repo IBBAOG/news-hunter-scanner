@@ -47,7 +47,7 @@ PING = "https://hc-ping.example/vantage-capability-uuid"
 
 ENV_NAMES = (
     "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "MARKET_DB_TARGET", "MARKET_DB_URL",
-    "MARKET_DB_NEWS_KEY", supabase_sync.PUBLIC_WRITE_PING_ENV,
+    "MARKET_DB_NEWS_KEY", "MARKET_DB_DIRECT_ORIGIN", supabase_sync.PUBLIC_WRITE_PING_ENV,
 )
 KEYWORD_RPCS = {"get_default_news_keywords_with_flags", store.USER_KEYWORD_PAIRS_RPC}
 

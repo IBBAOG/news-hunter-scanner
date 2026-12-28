@@ -59,6 +59,17 @@ IBBAOG/SectorData `docs/supabase/vm-selfhost/02-host.md` § 4.4 and § 5.
   the healthchecks.io check "SectorData A public write", pinged after each fully
   successful push through A; its silence means the Vercel → A1 path or the scan
   is broken.
+- **Direct path** (`news_hunter/market_route.py`). `/db` is a Vercel rewrite:
+  when Vercel paused the site (2026-12-24 to 28) every write got a 503 and
+  3.5 days of scans saved nothing. With the repository **secret**
+  `MARKET_DB_DIRECT_ORIGIN` (`https://<edge name>/<path secret>`, what
+  SectorData's `install_edge.sh print-origin` prints), requests to A go
+  straight to the VM and take `/db` only when that door does not open. A scan
+  that had to fall back saves its rows and exits `5`. Unset = `/db` only. The
+  origin never appears in a request url that httpx, postgrest or a log line can
+  see; never put it in a variable, an input or a command line. It is the same
+  secret Vercel uses: a rotation updates both (SectorData
+  `scripts/infra/README.md`, "Public edge").
 - `vm` with a missing or malformed variable is a configuration error: the scan
   and every script (`db_clients.run_cli`) exit `2` with the `DbConfigError`
   message before fetching anything, and `get_sink()` raises it; never a
@@ -68,7 +79,7 @@ IBBAOG/SectorData `docs/supabase/vm-selfhost/02-host.md` § 4.4 and § 5.
   8 KB (414 past it, against Supabase's ~25 KB): `query_url_budget()` sizes the
   chunks per store (6,000 encoded chars on A, 12,000 on B), and every lookup
   splits a chunk the gateway refuses with a 4xx instead of dropping its rows.
-- The 7 workflows that touch `news_articles` pass the three variables on every
+- The 7 workflows that touch `news_articles` pass the four settings on every
   database step (`tests/test_workflows.py` pins them);
   `refresh_brasil_energia_cookie.yml` (`clipping_cookies`) stays on B only.
 
