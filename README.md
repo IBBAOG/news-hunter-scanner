@@ -58,7 +58,7 @@ IBBAOG/SectorData `docs/supabase/vm-selfhost/02-host.md` § 4.4 and § 5.
   service key. Optional secret `HC_DB_PUBLIC_WRITE_URL` (scan.yml only):
   the healthchecks.io check "SectorData A public write", pinged after each fully
   successful push through A; its silence means the Vercel → A1 path or the scan
-  is broken.
+  is broken. With the direct path below in use it proves that path, not Vercel's.
 - **Direct path** (`news_hunter/market_route.py`). `/db` is a Vercel rewrite:
   when Vercel paused the site (2026-12-24 to 28) every write got a 503 and
   3.5 days of scans saved nothing. With the repository **secret**

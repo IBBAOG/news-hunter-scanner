@@ -199,7 +199,8 @@ def _lookup_rows(urls: list[str], max_chars: int, fetch, what: str) -> list[dict
 #: healthchecks.io ping url of the check "SectorData A public write" (02-host.md
 #: § 5, external vantage): pinged after each fully successful push through A, so
 #: its silence means the Vercel -> VM path (rewrite, DNS, TLS, firewall, nginx)
-#: or the scanner is broken. A capability url: a secret, never logged.
+#: or the scanner is broken; with MARKET_DB_DIRECT_ORIGIN set, the direct path instead
+#: (market_route). A capability url: a secret, never logged.
 PUBLIC_WRITE_PING_ENV = "HC_DB_PUBLIC_WRITE_URL"
 PUBLIC_WRITE_PING_TIMEOUT = 5.0
 
