@@ -16,20 +16,22 @@ not, except a direct origin that is wrong or out of date (a rotated path secret,
 does not resolve here). The site exercises /db all day; a direct path kept for emergencies would
 rot unseen. Unset = the client is built exactly as before this module existed.
 
-"The door does not open" = no connection (refused, DNS, TLS, connect timeout), or an error whose
-body is not JSON: PostgREST always answers JSON, so an HTML 404/502 comes from something in front
-of it. That closes the direct path for the rest of the process, and the service ends such a scan
-with DIRECT_PATH_EXIT (rows saved, but dependent on Vercel again). A connection that breaks
-mid-request (nginx closing an idle keep-alive) sends that one request to /db and closes nothing.
-PostgREST's own errors, 400/413/414/429 and read timeouts are the database's answer and are never
-retried here. A replay on /db is safe: every write of this repo is an upsert on url, or an
-update/delete by url.
+"The door does not open" = no connection (refused, DNS, TLS, connect timeout); an answer that is
+not PostgREST's, which is JSON or an empty 2xx (an HTML 404/502, a redirect, a 200 page: something
+in front of it answered, and nothing was saved); or a connection that breaks twice on one request.
+The first break (nginx closing an idle keep-alive) is retried once on a new direct connection. A
+closed door stays closed for the rest of the process, and news_hunter_service.py reports it
+(direct_path=down, the scan's second step). PostgREST's own errors, 400/413/414/429 and read
+timeouts are the database's answer and are never retried here. A replay, direct or on /db, is
+safe: every write of this repo is an upsert on url, or an update/delete by url.
 
 THE SECRET. This repository and its logs are public, and httpx logs every request url. So the
 origin never enters an httpx.Request the rest of the program can see: supabase-py, httpx's log
 line and every httpx / postgrest exception carry the public MARKET_DB_URL form, and only
 MarketTransport, under httpx's logging, builds the real url. Errors from below are re-raised with
 the origin scrubbed out. The direct leg speaks HTTP/1.1 (hpack logs request paths at DEBUG).
+No redirect is ever followed: a Location on the edge's name would become a visible httpx.Request,
+and httpx turns a redirected POST into a GET, which reads like a save.
 """
 from __future__ import annotations
 
@@ -55,7 +57,7 @@ class Route:
 
     def __init__(self, direct_origin: str, public_base: str) -> None:
         self._direct = direct_origin.rstrip("/")
-        self._public = public_base.rstrip("/")
+        self._public = str(httpx.URL(public_base)).rstrip("/")     # as httpx writes request urls
         parts = urlsplit(self._direct)
         self._host = parts.netloc
         self._hidden = (self._direct, parts.path.strip("/"), parts.netloc)
@@ -77,7 +79,7 @@ class Route:
             if self.down is not None:
                 return
             self.down = reason
-        log.warning("direct path to the market database failed (%s): this run goes through /db", reason)
+        log.warning("direct path to the market database failed (%s): this run asks /db from here on", reason)
 
     def count(self, path: str) -> None:
         with self._lock:
@@ -100,9 +102,11 @@ class Route:
 
 
 def _door_refused(response: httpx.Response) -> bool:
-    return (response.status_code >= 400
-            and response.status_code not in _ABOUT_THE_REQUEST
-            and "json" not in response.headers.get("content-type", "").lower())
+    """True when something other than PostgREST gave this (already read) answer."""
+    if (response.status_code in _ABOUT_THE_REQUEST
+            or "json" in response.headers.get("content-type", "").lower()):
+        return False
+    return not response.is_success or bool(response.content)
 
 
 class MarketTransport(httpx.BaseTransport):
@@ -112,6 +116,9 @@ class MarketTransport(httpx.BaseTransport):
                  public: httpx.BaseTransport | None = None) -> None:
         self.route = route
         self._direct = direct or httpx.HTTPTransport(http2=False)
+        # Keeps no connection: a retry on it always opens a new one.
+        self._direct_new = direct or httpx.HTTPTransport(
+            http2=False, limits=httpx.Limits(max_keepalive_connections=0))
         self._public = public or httpx.HTTPTransport(http2=True)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -129,26 +136,33 @@ class MarketTransport(httpx.BaseTransport):
         """The database's answer over the direct path, or None once that path is given up."""
         inner = self.route.direct_request(request)
         if inner is None:
+            self.route.give_up("a request outside MARKET_DB_URL")
             return None
-        try:
-            response = self._direct.handle_request(inner)
-        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-            self.route.give_up(type(e).__name__)
-            return None
-        except httpx.TimeoutException as e:
-            # The database is slow, and it is the same one behind /db: the caller's to judge.
-            raise type(e)(self.route.scrub(str(e))) from None
-        except httpx.TransportError as e:
-            log.info("direct path: %s, this request goes through /db", type(e).__name__)
-            return None
-        if _door_refused(response):
-            response.close()
-            self.route.give_up(f"HTTP {response.status_code}, not from PostgREST")
-            return None
-        return response
+        broke = ""
+        for transport in (self._direct, self._direct_new):
+            try:
+                response = transport.handle_request(inner)
+                response.read()
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                self.route.give_up(type(e).__name__)
+                return None
+            except httpx.TimeoutException as e:
+                # The database is slow, and it is the same one behind /db: the caller's to judge.
+                raise type(e)(self.route.scrub(str(e))) from None
+            except httpx.TransportError as e:
+                broke = type(e).__name__
+                log.info("direct path: %s on a request", broke)
+                continue
+            if _door_refused(response):
+                self.route.give_up(f"HTTP {response.status_code}, not from PostgREST")
+                return None
+            return response
+        self.route.give_up(f"{broke}, twice on one request")
+        return None
 
     def close(self) -> None:
         self._direct.close()
+        self._direct_new.close()
         self._public.close()
 
 
@@ -157,4 +171,4 @@ def http_client(route: Route, timeout: float) -> httpx.Client:
     # Below httpx's own log line nothing may describe a request, at any root level.
     for name in ("httpcore", "hpack", "h2"):
         logging.getLogger(name).setLevel(logging.WARNING)
-    return httpx.Client(transport=MarketTransport(route), timeout=timeout, follow_redirects=True)
+    return httpx.Client(transport=MarketTransport(route), timeout=timeout, follow_redirects=False)

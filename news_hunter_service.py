@@ -58,18 +58,35 @@ FATAL_EXIT = 1
 # still on (news_hunter/gnews_guard.py). An outage, red, and told apart from a
 # zero yield (3); the wrappers are carried over, not lost.
 GNEWS_BLOCKED_EXIT = 4
-# Exit code of a scan that saved its rows but could not reach the market database directly
-# (news_hunter/market_route.py): everything went through Vercel, so the next Vercel outage stops
-# the news again. Last in precedence: any other problem names itself first.
-DIRECT_PATH_EXIT = 5
+
+
+def _report_direct_path(problem: str) -> None:
+    """The scan gave up the direct path to the market database (news_hunter/market_route.py).
+
+    Not an exit code: SectorData's pager tells failures apart by the STEP that failed, so a scan
+    red for this alone would hide a later one that saves nothing. `direct_path=down` goes to
+    $GITHUB_OUTPUT and scan.yml's second step fails on it; when the scan step itself fails, that
+    second step is skipped and the scan's own problem is the one named.
+    """
+    log.error("DIRECT-PATH the direct path to the market database was given up (%s): requests after that "
+              "were sent to Vercel's /db. Whether rows were saved is told by the save lines, not by this one",
+              problem)
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("direct_path=down\n")
+    except OSError as e:
+        log.error("DIRECT-PATH could not write $GITHUB_OUTPUT: %s", type(e).__name__)
 
 
 def _zero_yield_exit(result: dict) -> int:
     """0 when the scan is healthy. Otherwise one ERROR line per problem and:
     FATAL_EXIT when run_search recorded a `fatal:` error, else GNEWS_BLOCKED_EXIT
     when the Google News decoder was blocked, else ZERO_YIELD_EXIT when a
-    guarded stage tripped (see news_hunter/zero_yield.py), else DIRECT_PATH_EXIT
-    when the direct path to the market database was given up.
+    guarded stage tripped (see news_hunter/zero_yield.py). A direct path to the
+    market database that was given up is reported apart: _report_direct_path.
     """
     from news_hunter.supabase_sync import direct_path_problem
     from news_hunter.zero_yield import violations
@@ -95,16 +112,14 @@ def _zero_yield_exit(result: dict) -> int:
         print(f"::error title=Google News decoder blocked::{data}", flush=True)
     path_problem = direct_path_problem()
     if path_problem:
-        log.error("DIRECT-PATH the market database's direct path is down (%s); rows went through Vercel",
-                  path_problem)
-        print("::error title=Direct path to the market database down::the scan depended on Vercel's /db", flush=True)
+        _report_direct_path(path_problem)
     if fatal:
         return FATAL_EXIT
     if blocked:
         return GNEWS_BLOCKED_EXIT
     if tripped:
         return ZERO_YIELD_EXIT
-    return DIRECT_PATH_EXIT if path_problem else 0
+    return 0
 
 
 def _run_once() -> int:

@@ -3,8 +3,11 @@
 Pinned here:
 * the incident: Vercel answering 503 "The deployment is currently unavailable" to everything.
   With the direct path every row is saved; without it the push saves nothing (the control);
-* direct first, /db only when the direct door does not open: no connection, or an error that did
-  not come from PostgREST; then /db for the rest of the process, and the scan exits 5;
+* direct first, /db only when the direct door does not open: no connection, an answer that did not
+  come from PostgREST (a redirect and a 200 page included), or a connection that breaks twice on
+  one request; then /db for the rest of the process, and the scan says direct_path=down without
+  touching its exit code;
+* no redirect is followed on either path;
 * the database's own answers (JSON errors, 429, 414, read timeouts) are never replayed on /db;
 * the origin (name and path secret) never reaches a log record, an exception, a traceback, a
   repr or stdout, at any log level, in any of those cases;
@@ -57,6 +60,15 @@ class _Path(httpx.BaseTransport):
 
     def close(self):
         self.closed = True
+
+
+def _then(*behaviours):
+    """One behaviour per request, the last one from then on."""
+    left = list(behaviours)
+
+    def behave(request):
+        return (left.pop(0) if len(left) > 1 else left[0])(request)
+    return behave
 
 
 def _raise(exc):
@@ -184,6 +196,10 @@ CLOSED_DOORS = {
     "blackhole": _raise(httpx.ConnectTimeout("timed out")),
     "rotated secret (nginx 404)": lambda r: httpx.Response(404, text="<html>404</html>", headers=HTML),
     "nginx 502": lambda r: httpx.Response(502, text="<html>502</html>", headers=HTML),
+    "a 200 page": lambda r: httpx.Response(200, text="<html>welcome</html>", headers=HTML),
+    "a 201 without a type": lambda r: httpx.Response(201, content=b"ok"),
+    "redirect 301": lambda r: httpx.Response(301, text="<html>301</html>", headers={**HTML, "location": f"{ORIGIN}/x"}),
+    "redirect 307, no body": lambda r: httpx.Response(307, headers={"location": f"https://{EDGE}/{SECRET}/y"}),
 }
 
 
@@ -210,15 +226,99 @@ def test_both_paths_down_is_a_failed_push_that_names_no_origin(paths, everything
     _assert_hidden(text)
 
 
-def test_a_dropped_keep_alive_sends_one_request_to_db_and_keeps_the_direct_path(paths, everything):
+BREAKS = [httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError]
+
+
+@pytest.mark.parametrize("exc", BREAKS)
+def test_a_dropped_connection_is_retried_direct_even_with_vercel_down(paths, everything, exc):
     direct, vercel = paths
-    direct.behave = _raise(httpx.RemoteProtocolError(f"Server disconnected {ORIGIN}"))
+    vercel.behave = _vercel_paused
+    direct.behave = _then(_raise(exc(f"Server disconnected {ORIGIN}")), _database)
     assert supabase_sync.push_new([_article()]) == 1
-    direct.behave = _database
-    assert supabase_sync.push_new([_article(1)]) == 1
-    assert len(direct.requests) == 2 and len(vercel.requests) == 1
+    assert len(direct.requests) == 2 and not vercel.requests
+    assert direct.bodies[0] == direct.bodies[1] and json.loads(direct.bodies[1])[0]["url"] == "https://example.com/0"
     assert supabase_sync.direct_path_problem() is None
     _assert_hidden(everything())
+
+
+@pytest.mark.parametrize("exc", BREAKS)
+def test_a_request_that_breaks_twice_goes_through_db_and_is_reported(paths, everything, exc):
+    direct, vercel = paths
+    direct.behave = _raise(exc(f"Server disconnected {ORIGIN}"))
+    assert supabase_sync.push_new([_article()]) == 1
+    assert supabase_sync.push_new([_article(1)]) == 1
+    assert len(direct.requests) == 2 and len(vercel.requests) == 2
+    assert supabase_sync.direct_path_problem() == f"{exc.__name__}, twice on one request"
+    _assert_hidden(everything())
+
+
+def test_the_retry_opens_a_new_connection():
+    """Real sockets: the server answers one request per connection and hangs up on a second one."""
+    accepted, listener = [], socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            accepted.append(conn)
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]")
+            threading.Thread(target=lambda c=conn: (c.recv(65536), c.close()), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+    route, vercel = market_route.Route(f"http://127.0.0.1:{listener.getsockname()[1]}/{SECRET}", A_URL), _Path(_database)
+    try:
+        with httpx.Client(transport=market_route.MarketTransport(route, public=vercel), timeout=5) as client:
+            for _ in range(3):
+                assert client.get(f"{A_URL}/rest/v1/news_articles").json() == []
+        assert route.down is None and not vercel.requests and len(accepted) == 3
+    finally:
+        listener.close()
+
+
+# ------------------------------------------------------------------ redirects
+
+def test_no_redirect_is_followed_and_a_redirected_post_is_no_save(paths, everything):
+    """httpx would send a 301 POST again as a GET, whose 200 reads like a save, and log its url."""
+    direct, vercel = paths
+    direct.behave = CLOSED_DOORS["redirect 301"]
+    vercel.behave = lambda r: httpx.Response(308, headers={"location": f"https://{EDGE}/{SECRET}/rest/v1/news_articles"})
+    assert supabase_sync.push_new([_article()]) == 0
+    assert [r.method for r in (*direct.requests, *vercel.requests)][:2] == ["POST", "POST"]
+    assert all(str(r.url).startswith(A_URL + "/rest/v1/") and r.method == "POST" for r in vercel.requests)
+    assert supabase_sync.direct_path_problem() == "HTTP 301, not from PostgREST"
+    logged = everything()
+    assert "HTTP Request: GET" not in logged
+    _assert_hidden(logged)
+
+
+def test_the_clients_of_a_follow_no_redirect(paths):
+    assert supabase_sync.get_sink().client.postgrest.session.follow_redirects is False
+
+
+def test_the_public_base_is_compared_as_httpx_writes_it(paths):
+    direct, vercel = paths
+    client = httpx.Client(transport=market_route.MarketTransport(
+        market_route.Route(ORIGIN, "https://OilAndGasData.vercel.app:443/db/")))
+    assert client.get(f"{A_URL}/rest/v1/news_articles").status_code == 200
+    assert len(direct.requests) == 1 and not vercel.requests
+
+
+def test_a_request_outside_the_public_base_is_reported(paths):
+    _, vercel = paths
+    route = market_route.Route(ORIGIN, "https://other.example/db")
+    client = httpx.Client(transport=market_route.MarketTransport(route))
+    assert client.get(f"{A_URL}/rest/v1/news_articles").status_code == 200
+    assert len(vercel.requests) == 1 and route.down == "a request outside MARKET_DB_URL"
+
+
+def test_an_empty_2xx_is_postgrests_minimal_answer(paths):
+    direct, vercel = paths
+    direct.behave = lambda r: httpx.Response(204)
+    client = httpx.Client(transport=market_route.MarketTransport(route := market_route.Route(ORIGIN, A_URL)))
+    assert client.delete(f"{A_URL}/rest/v1/news_articles?url=eq.x").status_code == 204
+    assert route.down is None and not vercel.requests
 
 
 # ------------------------------------------------------------------ the database's own answers
@@ -303,7 +403,8 @@ def test_a_real_refused_connection_falls_back(everything):
 
 @pytest.mark.parametrize("bad", [
     f"http://{EDGE}/{SECRET}", f"{ORIGIN}/rest/v1", f"https://{EDGE}", f"https://{EDGE}/{SECRET}x",
-    SECRET, f"{ORIGIN}?a=1", f"https://user:pw@{EDGE}/{SECRET}",
+    SECRET, f"{ORIGIN}?a=1", f"https://user:pw@{EDGE}/{SECRET}", f"https://edge..test/{SECRET}",
+    f"https://-edge.test/{SECRET}", f"https://edge/{SECRET}", f"https://{'a' * 64}.test/{SECRET}",
 ])
 def test_a_malformed_origin_stops_the_run_without_its_value(paths, monkeypatch, everything, bad):
     monkeypatch.setenv("MARKET_DB_DIRECT_ORIGIN", bad)
@@ -326,17 +427,51 @@ def test_describe_and_reprs_hide_the_origin():
     assert "direct path first" in db_clients.describe(targets)
 
 
-@pytest.mark.parametrize("result, down, code", [
-    ({}, False, 0),
-    ({}, True, service.DIRECT_PATH_EXIT),
-    ({"errors": ["fatal: save wrote 0 of 3 rows"]}, True, service.FATAL_EXIT),
-    ({"gnews_blocked": {"state": "tripped", "reason": "429", "until": None}}, True, service.GNEWS_BLOCKED_EXIT),
+TRIPPED = {"stage_stats": "tripped"}
+
+
+@pytest.mark.parametrize("result, code", [
+    ({}, 0),
+    ({"errors": ["fatal: save wrote 0 of 3 rows"]}, service.FATAL_EXIT),
+    ({"gnews_blocked": {"state": "tripped", "reason": "429", "until": None}}, service.GNEWS_BLOCKED_EXIT),
+    (TRIPPED, service.ZERO_YIELD_EXIT),
 ])
-def test_exit_codes(paths, everything, result, down, code):
+@pytest.mark.parametrize("down", [False, True])
+def test_the_direct_path_never_changes_the_exit_code(paths, everything, monkeypatch, tmp_path, result, code, down):
+    out = tmp_path / "github_output"
+    out.write_text("before=1\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr("news_hunter.zero_yield.violations", lambda stats: ["rss: 0 of 90"] if stats else [])
     sink = supabase_sync.get_sink()
     if down:
         sink.route.give_up("ConnectError")
     assert service._zero_yield_exit(result) == code
+    assert out.read_text(encoding="utf-8") == "before=1\n" + ("direct_path=down\n" if down else "")
     text = everything()
-    assert ("::error title=Direct path to the market database down::" in text) == down
+    assert ("DIRECT-PATH" in text) == down
     _assert_hidden(text)
+
+
+@pytest.mark.parametrize("where", [None, "no-such-dir/file"])
+def test_without_a_usable_github_output_the_scan_still_ends(paths, everything, monkeypatch, tmp_path, where):
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    if where:
+        monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / where))
+    supabase_sync.get_sink().route.give_up("ConnectError")
+    assert service._zero_yield_exit({}) == 0
+    assert "DIRECT-PATH the direct path" in everything()
+
+
+def test_a_lost_second_batch_is_not_reported_as_saved(paths, everything, monkeypatch):
+    """The first batch is saved direct, then the direct path dies with Vercel down: one line says the path
+    was given up, and it claims nothing about the rows."""
+    direct, vercel = paths
+    monkeypatch.setenv("GITHUB_OUTPUT", "")
+    vercel.behave = _vercel_paused
+    assert supabase_sync.push_new([_article()]) == 1
+    direct.behave = CLOSED_DOORS["refused"]
+    assert supabase_sync.push_new([_article(1)]) == 0
+    service._zero_yield_exit({})
+    line = next(ln for ln in everything().splitlines() if "DIRECT-PATH" in ln)
+    assert "sent to Vercel's /db" in line and "not by this one" in line
+    assert "went through" not in line and "saved its rows" not in line

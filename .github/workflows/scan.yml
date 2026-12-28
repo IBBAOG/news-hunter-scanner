@@ -33,7 +33,8 @@ jobs:
 
       - run: pip install --no-cache-dir -r requirements.txt
 
-      - run: python news_hunter_service.py --once
+      - id: scan
+        run: python news_hunter_service.py --once
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
@@ -57,3 +58,13 @@ jobs:
           # from the SectorData self-hosted runner instead
           # (news_hunter_brasil_energia_scan.yml, SCAN_ONLY_SOURCES).
           SCAN_SKIP_SOURCES: brasil_energia
+
+      # The scan's rows are its own step's business. This one is red when the scan gave up the
+      # direct path to the VM, so the next Vercel outage would stop the news again. A step of its
+      # own, by name: SectorData's pager pages again when the failing STEP changes, so a later scan
+      # that saves nothing is not hidden behind this. No always(): a failed scan names itself.
+      - name: Direct path to the market database
+        if: steps.scan.outputs.direct_path == 'down'
+        run: |
+          echo "::error title=Direct path to the market database down::the scan had to ask Vercel's /db (reason: its DIRECT-PATH log line)"
+          exit 1

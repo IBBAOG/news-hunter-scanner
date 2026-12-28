@@ -58,7 +58,8 @@ MARKET_URL_ENV = "MARKET_DB_URL"
 NEWS_KEY_ENV = "MARKET_DB_NEWS_KEY"
 DIRECT_ORIGIN_ENV = "MARKET_DB_DIRECT_ORIGIN"
 #: https://<name>/<path secret>, the exact shape of SectorData's `install_edge.sh print-origin`.
-DIRECT_ORIGIN_RX = re.compile(r"https://[a-z0-9.-]+/[A-Za-z0-9]{32}")
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"     # SectorData scripts/infra/edge/edge_probe.py NAME_RE
+DIRECT_ORIGIN_RX = re.compile(rf"https://{_LABEL}(?:\.{_LABEL})+/[A-Za-z0-9]{{32}}")
 STATE_URL_ENV = "SUPABASE_URL"
 STATE_KEY_ENV = "SUPABASE_SERVICE_KEY"
 

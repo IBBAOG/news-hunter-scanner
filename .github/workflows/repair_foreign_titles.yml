@@ -67,8 +67,6 @@ jobs:
           MARKET_DB_TARGET: ${{ vars.MARKET_DB_TARGET }}
           MARKET_DB_URL: ${{ vars.MARKET_DB_URL }}
           MARKET_DB_NEWS_KEY: ${{ secrets.MARKET_DB_NEWS_KEY }}
-          # optional, straight to the VM (unset = MARKET_DB_URL only): news_hunter/market_route.py
-          MARKET_DB_DIRECT_ORIGIN: ${{ secrets.MARKET_DB_DIRECT_ORIGIN }}
           LIMIT: ${{ inputs.limit || '500' }}
           LANG_TAG: ${{ inputs.lang }}
           DRY: ${{ inputs.dry_run }}
