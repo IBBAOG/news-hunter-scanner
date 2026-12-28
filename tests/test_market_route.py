@@ -22,6 +22,7 @@ import logging
 import socket
 import threading
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import httpx
@@ -199,6 +200,7 @@ CLOSED_DOORS = {
     "a 200 page": lambda r: httpx.Response(200, text="<html>welcome</html>", headers=HTML),
     "a 201 without a type": lambda r: httpx.Response(201, content=b"ok"),
     "redirect 301": lambda r: httpx.Response(301, text="<html>301</html>", headers={**HTML, "location": f"{ORIGIN}/x"}),
+    "redirect 302, JSON": lambda r: httpx.Response(302, json={"to": "x"}, headers={"location": f"{ORIGIN}/x"}),
     "redirect 307, no body": lambda r: httpx.Response(307, headers={"location": f"https://{EDGE}/{SECRET}/y"}),
 }
 
@@ -253,8 +255,19 @@ def test_a_request_that_breaks_twice_goes_through_db_and_is_reported(paths, ever
 
 
 def test_the_retry_opens_a_new_connection():
-    """Real sockets: the server answers one request per connection and hangs up on a second one."""
+    """Real sockets. Two requests at once leave two idle connections in the pool; the server answers one
+    request per connection and hangs up on a second one. A retry from the pool would take the other
+    idle connection and break again."""
     accepted, listener = [], socket.create_server(("127.0.0.1", 0))
+    together = threading.Barrier(2)
+
+    def one(conn, n):
+        with conn:
+            conn.recv(65536)
+            if n <= 2:
+                together.wait(10)          # both requests are in flight: neither can reuse the other's
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]")
+            conn.recv(65536)               # kept idle; hangs up when a second request comes
 
     def serve():
         while True:
@@ -263,15 +276,17 @@ def test_the_retry_opens_a_new_connection():
             except OSError:
                 return
             accepted.append(conn)
-            conn.recv(65536)
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]")
-            threading.Thread(target=lambda c=conn: (c.recv(65536), c.close()), daemon=True).start()
+            threading.Thread(target=one, args=(conn, len(accepted)), daemon=True).start()
     threading.Thread(target=serve, daemon=True).start()
     route, vercel = market_route.Route(f"http://127.0.0.1:{listener.getsockname()[1]}/{SECRET}", A_URL), _Path(_database)
     try:
-        with httpx.Client(transport=market_route.MarketTransport(route, public=vercel), timeout=5) as client:
-            for _ in range(3):
-                assert client.get(f"{A_URL}/rest/v1/news_articles").json() == []
+        with httpx.Client(transport=market_route.MarketTransport(route, public=vercel), timeout=20) as client:
+            def ask():
+                return client.get(f"{A_URL}/rest/v1/news_articles").json()
+            with ThreadPoolExecutor(2) as pool:
+                assert [f.result() for f in [pool.submit(ask), pool.submit(ask)]] == [[], []]
+            assert len(accepted) == 2
+            assert ask() == []
         assert route.down is None and not vercel.requests and len(accepted) == 3
     finally:
         listener.close()

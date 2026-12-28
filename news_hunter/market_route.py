@@ -103,6 +103,8 @@ class Route:
 
 def _door_refused(response: httpx.Response) -> bool:
     """True when something other than PostgREST gave this (already read) answer."""
+    if 300 <= response.status_code < 400:     # PostgREST never redirects, whatever the type says
+        return True
     if (response.status_code in _ABOUT_THE_REQUEST
             or "json" in response.headers.get("content-type", "").lower()):
         return False
