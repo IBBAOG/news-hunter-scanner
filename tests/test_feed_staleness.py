@@ -130,11 +130,11 @@ def test_the_wave_5_slow_feeds_actually_get_their_budget():
     (six then; the two Palladian feeds died on 2026-10 and were dropped)."""
     for key, min_days in (
         ("www.eia.gov", 5),              # one Today-in-Energy note per weekday
-        ("calgaryherald.com", 5),        # regional section feed
+        # calgaryherald.com left on 2026-12-29: site-wide news sitemap now.
         ("www.energymonitor.ai", 4),     # analysis desk
         # www.worldpipelines.com / www.tanksterminals.com left this list on
         # 2026-10-19: their feeds died and the titles are GNews-routed now.
-        ("www.theguardian.com", 3),      # business/oil TAG feed, 20 items / 290h
+        # www.theguardian.com left on 2026-12-29: feed blocked, GNews-routed.
     ):
         budget = feed_stale_hours(key)
         assert budget > FEED_STALE_HOURS_DEFAULT, f"{key} still on the 48h default"

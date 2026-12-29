@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from news_hunter import fetcher  # noqa: E402
 from news_hunter import translate as translate_mod  # noqa: E402
 from news_hunter.fetcher import _entry_to_item  # noqa: E402
 from news_hunter.sources import (  # noqa: E402
@@ -75,6 +76,35 @@ def test_subdomain_source_is_tagged_en():
     )
     assert it.source_domain == "energy.economictimes.indiatimes.com"
     assert it.source_lang == "en"
+
+
+def test_news_sitemap_items_get_the_same_stamp(monkeypatch):
+    # Calgary Herald (2026-12-29) is the first international outlet read through
+    # a Google News sitemap, which builds its items outside _entry_to_item.
+    def sitemap(loc: str) -> bytes:
+        return (
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
+            'xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"><url>'
+            f"<loc>{loc}</loc><news:news><news:title>Crude by rail</news:title>"
+            "<news:publication_date>2026-12-29T05:00:00-06:00</news:publication_date>"
+            "</news:news></url></urlset>"
+        ).encode()
+
+    class _Resp:
+        def __init__(self, content: bytes):
+            self.content = content
+
+        def raise_for_status(self) -> None:
+            return None
+
+    for feed_domain, loc, lang in (
+        ("calgaryherald.com", "https://calgaryherald.com/opinion/columnists/x/", "en"),
+        ("valor.globo.com", "https://valor.globo.com/empresas/noticia/x.ghtml", None),
+    ):
+        monkeypatch.setattr(fetcher.requests, "get", lambda *a, _l=loc, **k: _Resp(sitemap(_l)))
+        items, err = fetcher._fetch_sitemap(RSS_FEEDS[feed_domain][0], feed_domain)
+        assert err is None
+        assert [(i.source_domain, i.source_lang) for i in items] == [(feed_domain, lang)]
 
 
 # ============================================================================
@@ -139,7 +169,6 @@ def test_set_is_disjoint_from_gnews_english_and_foreign_domains():
 # link host of every entry (counts in the sources.py comments).
 _ARTICLE_HOST_ALIASES: dict[str, str] = {
     "businessday.co.za": "www.businesslive.co.za",
-    "energyconnects.com": "www.pipelineoilandgasnews.com",
     "trend.az": "en.trend.az",
 }
 
@@ -217,7 +246,7 @@ def test_every_www_entry_has_its_apex_twin():
 _WAVE5_ITEM_URLS: tuple[tuple[str, str], ...] = (
     # --- Wave 5A ---
     ("www.ft.com", "https://www.ft.com/content/4845a503-3ddd-4bb7-a469-c51f275bc873?syn-25a6b1a6=1"),
-    ("www.theguardian.com", "https://www.theguardian.com/business/2026/sep/14/oil-prices-rise-drone-attacks-saudi-arabia-east-west-pipeline"),
+    # www.theguardian.com moved to GNews on 2026-12-29 (feed 403 for the runner).
     ("www.cbsnews.com", "https://www.cbsnews.com/live-updates/iran-war-us-trump-oil-strait-of-hormuz/"),
     # --- Wave 5B ---
     ("www.investing.com", "https://www.investing.com/news/commodities-news/diplomacy-stumbles-with-postponement-of-meeting-on-strait-of-hormuz-proposal-4898762"),
@@ -231,7 +260,7 @@ _WAVE5_ITEM_URLS: tuple[tuple[str, str], ...] = (
     ("www.afr.com", "https://www.afr.com/rear-window/richard-white-s-abandoned-aldi-supermarket-gets-sold-20260913-p60wv3?ref=rss&utm_medium=rss&utm_source=rss_markets"),
     # --- Wave 5C (the first two are the misclassification cases) ---
     ("www.businesslive.co.za", "https://www.businessday.co.za/world/international-companies/2026-09-14-ai-safety-warnings-spark-tech-stock-slide/"),
-    ("www.pipelineoilandgasnews.com", "https://www.energyconnects.com/news/oil/2026/september/trump-announces-russia-ukraine-energy-truce-kyiv-says-not-yet/"),
+    ("www.energyconnects.com", "https://www.energyconnects.com/news/oil/2026/september/trump-announces-russia-ukraine-energy-truce-kyiv-says-not-yet/"),
     # www.middleeasteye.net moved to GNews on 2026-10-19 (feed WAF-tarpitted).
     ("www.tehrantimes.com", "https://www.tehrantimes.com/news/530029/Iran-says-it-is-no-longer-afraid-of-confronting-US-or-Israel"),
     ("www.dailysabah.com", "https://www.dailysabah.com/business/economy/norway-mulls-jail-terms-for-trade-with-illegal-israeli-settlements"),
@@ -258,7 +287,7 @@ _WAVE5_ITEM_URLS: tuple[tuple[str, str], ...] = (
     ("rbnenergy.com", "https://rbnenergy.com/daily-posts/blog/us-refiners-already-running-hard-relief-diesel-remains-elusive"),
     ("www.fuelsandlubes.com", "https://www.fuelsandlubes.com/arteco-coolant-wins-nvidia-qualification-for-data-centres/"),
     ("www.energymonitor.ai", "https://www.energymonitor.ai/analyst-comment/europe-policies-offshore-wind-as-renewable-power/"),
-    ("www.shipandbunker.com", "https://shipandbunker.com/news/apac/791714-owners-no-longer-fear-bunker-supply-shortage-despite-ongoing-hormuz-disruption"),
+    # www.shipandbunker.com moved to GNews on 2026-12-29 (feed 404).
     ("www.seatrade-maritime.com", "https://www.seatrade-maritime.com/containers/gemini-brings-four-services-back-to-red-sea-suez-route"),
     ("www.kpler.com", "https://www.kpler.com/blog/crude-tanker-rates-hit-new-highs-as-hormuz-risk-escalates"),
     ("www.eia.gov", "https://www.eia.gov/todayinenergy/detail.php?id=68125"),

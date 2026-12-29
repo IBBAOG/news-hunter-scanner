@@ -60,15 +60,17 @@ WAVE_5A_GNEWS = (
     "abcnews.com",
     "nbcnews.com",
     "foxbusiness.com",
+    # Moved RSS -> GNews on 2026-12-29 (feed 403 for the runner).
+    "theguardian.com",
 )
 
-# The 3 outlets Wave 5A kept on RSS: RSS_FEEDS key -> the feed URLs registered.
+# The outlets Wave 5A kept on RSS: RSS_FEEDS key -> the feed URLs registered.
+# The Guardian left this map on 2026-12-29 (feed 403 for the runner -> GNews).
 WAVE_5A_RSS = {
     "www.ft.com": (
         "https://www.ft.com/commodities?format=rss",
         "https://www.ft.com/companies/energy?format=rss",
     ),
-    "www.theguardian.com": ("https://www.theguardian.com/business/oil/rss",),
     "www.cbsnews.com": ("https://www.cbsnews.com/latest/rss/world",),
 }
 

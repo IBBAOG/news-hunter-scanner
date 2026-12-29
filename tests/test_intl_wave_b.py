@@ -108,5 +108,8 @@ def test_measured_and_rejected_feeds_are_not_registered():
         "https://www.france24.com/en/business-tech/rss",
         "https://www.lemonde.fr/en/economy/rss_full.xml",
         "https://calgaryherald.com/feed/",
+        # Dead since 2026-12: Postmedia redirects its section feeds to HTML.
+        "https://calgaryherald.com/category/business/energy/feed/",
+        "https://financialpost.com/category/commodities/energy/feed/",
     ):
         assert url not in registered, f"{url} was measured and rejected"

@@ -27,7 +27,7 @@ from news_hunter import translate as _translate  # noqa: E402
 #: for the same outlet, so `registered_hosts()` below cannot derive them.
 #:
 #: A feed host is not always the article host: www.pipelineoilandgasnews.com
-#: links 30/30 items to energyconnects.com (measured on the parallel branch
+#: (dead, replaced by the energyconnects.com feed on 2026-12-29) linked 30/30 items to energyconnects.com (measured on the parallel branch
 #: intl-post-sources, item A, which registers that host in
 #: INTERNATIONAL_RSS_DOMAINS), Business Day South Africa publishes on
 #: businessday.co.za while its feed is businesslive.co.za, and Trend's feed is

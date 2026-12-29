@@ -36,7 +36,8 @@ from news_hunter.sources import (  # noqa: E402
 # WAVE_C_GNEWS).
 WAVE_C_RSS = {
     "www.businesslive.co.za": "businesslive.co.za",
-    "www.pipelineoilandgasnews.com": "pipelineoilandgasnews.com",
+    # Replaced the dead www.pipelineoilandgasnews.com feed on 2026-12-29.
+    "www.energyconnects.com": "energyconnects.com",
     "www.tehrantimes.com": "tehrantimes.com",
     "www.dailysabah.com": "dailysabah.com",
     "www.koreaherald.com": "koreaherald.com",

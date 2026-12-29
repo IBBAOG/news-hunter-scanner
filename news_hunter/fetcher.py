@@ -370,6 +370,9 @@ def _fetch_sitemap(feed_url: str, feed_domain: str) -> tuple[list[RawItem], str 
                 published_at=published,
                 source_domain=src_domain,
                 feed_domain=feed_domain,
+                # Same stamp as _entry_to_item: without it an international
+                # outlet read through its news sitemap lands as national.
+                source_lang="en" if src_domain in INTERNATIONAL_RSS_DOMAINS else None,
             )
         )
     return items, None

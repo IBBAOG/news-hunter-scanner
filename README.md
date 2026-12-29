@@ -792,7 +792,7 @@ items and is not what the outlet's own feed links to).
 | The Washington Post | washingtonpost.com | GNews en-US | 40 |
 | The Economist | economist.com | GNews en-US | 19 (~12 are the daily World in Brief) |
 | BBC News | bbc.com | GNews en-US | 23 |
-| The Guardian | theguardian.com | RSS | 11 (business/oil tag, 15 fresh) |
+| The Guardian | theguardian.com | GNews (RSS 403 for the runner since 2026-11) | 8 (GNews 7d, 2026-12-29) |
 | The Times | thetimes.com | GNews en-US | 7 |
 | The Telegraph | telegraph.co.uk | GNews en-US | 21 |
 | Sky News | news.sky.com | GNews en-US | 13 |
@@ -826,8 +826,8 @@ items and is not what the outlet's own feed links to).
 | Le Monde in English | lemonde.fr | RSS | 3 (13h) |
 | The Irish Times | irishtimes.com | RSS | 10 |
 | City A.M. | cityam.com | RSS | 3 (13h) |
-| Financial Post | financialpost.com | RSS | 1 (2h) site-wide + 2 energy |
-| Calgary Herald | calgaryherald.com | RSS | 2 |
+| Financial Post | financialpost.com | RSS (energy section feed died 2026-12) | 1 (24h, 2026-12-29) site-wide |
+| Calgary Herald | calgaryherald.com | News sitemap (RSS died 2026-11) | 0 in the 2026 Christmas week; 3 over 1-29 Dec |
 | ABC News Australia | abc.net.au | RSS | 2 (12h) |
 | Australian Financial Review | afr.com | RSS | 7 (109h) markets + 3 (9h) front |
 | Houston Chronicle | houstonchronicle.com | GNews en-US | 35 |
@@ -896,7 +896,7 @@ comment in `sources.py` carries each rejected surface with its numbers.
 | Oil & Gas Middle East | oilandgasmiddleeast.com | GNews en-US | 37 (of 38 items) |
 | AGBI | agbi.com | GNews en-US | 26 |
 | Trade Arabia | tradearabia.com/news | GNews en-US | 13 |
-| Pipeline Oil & Gas Magazine | pipelineoilandgasnews.com | RSS | 14 (121h) |
+| Energy Connects (ex Pipeline Oil & Gas Magazine feed, host dead 2026-10) | energyconnects.com | RSS | 15 (2026-12-29) |
 | Nikkei Asia | asia.nikkei.com | GNews en-US | 11 |
 | The Japan Times | japantimes.co.jp | GNews en-US | 14 |
 | NHK World | www3.nhk.or.jp/nhkworld | GNews en-US | 3 |
@@ -964,7 +964,7 @@ GNews 2 items / pass=0).
 | RBN Energy | rbnenergy.com | RSS | 11 |
 | Fuels & Lubes (F+L Daily) | fuelsandlubes.com | RSS | 17 |
 | Energy Monitor | energymonitor.ai | RSS | 4 (2 on-beat) |
-| Ship & Bunker | shipandbunker.com | RSS | 10 |
+| Ship & Bunker | shipandbunker.com/news | GNews (RSS 404 since 2026-10) | 20 (GNews 7d, 2026-12-29) |
 | Seatrade Maritime News | seatrade-maritime.com | RSS | 19 |
 | Kpler | kpler.com | RSS (Insights blog) | 13 |
 | US EIA (Today in Energy) | eia.gov | RSS (14s timeout override) | 2 |

@@ -31,7 +31,6 @@ WAVE_5E_RSS = {
     "rbnenergy.com": "rbnenergy.com",
     "fuelsandlubes.com": "www.fuelsandlubes.com",
     "energymonitor.ai": "www.energymonitor.ai",
-    "shipandbunker.com": "www.shipandbunker.com",
     "seatrade-maritime.com": "www.seatrade-maritime.com",
     "kpler.com": "www.kpler.com",
     "eia.gov": "www.eia.gov",
@@ -56,6 +55,8 @@ WAVE_5E_GNEWS = (
     "lngindustry.com",
     "worldpipelines.com",
     "tanksterminals.com",
+    # Moved RSS -> GNews on 2026-12-29 (every feed path 404).
+    "shipandbunker.com/news",
 )
 
 # Measured 0 items on every surface on 2026-09-14 (or, for petrolplaza.com, a

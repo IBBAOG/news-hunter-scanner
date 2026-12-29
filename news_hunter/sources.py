@@ -822,9 +822,12 @@ RSS_FEEDS: dict[str, list[str]] = {
     # duplicates. GNews site:theguardian.com measured pass=23/7d -- more recall
     # across the world / environment desks, but title-only and noisier; the oil
     # tag IS the beat, so RSS. Links are www -> apex theguardian.com.
-    "www.theguardian.com": [
-        "https://www.theguardian.com/business/oil/rss",
-    ],
+    # MOVED TO GNews on 2026-12-29: the feed answers HTTP 403 to the runner (200
+    # from a residential IP; last row 2026-11-23). See the ENGLISH_NO_RSS_DOMAINS
+    # "2026-12-29 RSS -> GNews moves" block.
+    # "www.theguardian.com": [
+    #     "https://www.theguardian.com/business/oil/rss",
+    # ],
     # CBS News (cbsnews.com) -- registered on RSS deliberately, AGAINST the much
     # bigger GNews number, because the two surfaces carry different things:
     #   - RSS /latest/rss/world (registered): items=30 span=197h fresh=29 pass=7
@@ -982,9 +985,11 @@ RSS_FEEDS: dict[str, list[str]] = {
     # GNews pass set for reference (16/7d): Enbridge buying Tallgrass, OPEC+
     # quotas, Trans Mountain flows to Asia, IEA demand warnings.
     # Feed and article links are apex (no www), so the key is the apex.
+    # Energy section feed DROPPED 2026-12-29: Postmedia retired its section
+    # feeds, the URL redirects to the HTML page /category/energy/ ("syntax
+    # error" in the scan log). /feed/ is alive (items=10 span=24h pass=1).
     "financialpost.com": [
         "https://financialpost.com/feed/",
-        "https://financialpost.com/category/commodities/energy/feed/",
     ],
     # Calgary Herald (calgaryherald.com) -- Postmedia Calgary daily, i.e. the
     # oil patch hometown paper. ENERGY SECTION ONLY:
@@ -1001,8 +1006,15 @@ RSS_FEEDS: dict[str, list[str]] = {
     # Low volume is intrinsic (a city daily); registered for the Varcoe column
     # and the Alberta deal flow the national wires do not carry.
     # Feed and article links are apex (no www), so the key is the apex.
+    # NEWS SITEMAP SINCE 2026-12-29: Postmedia retired the feeds (/feed/ and the
+    # section feed redirect to HTML; last row 2026-11-28). The news sitemap is
+    # live on the runner (items=23 span=41h fetch=0.04s) and carries the Varcoe
+    # column. Low volume: pass=0 rescued=0 in the Christmas week measured, but 3
+    # of the 481 urls published 1-29 Dec match the live keywords, all on-beat
+    # (crude by rail, oil price slide, AltaGas LPG exports). GNews is worse:
+    # items=46 fresh=46 pass=0 / 7d, and it would cost a query.
     "calgaryherald.com": [
-        "https://calgaryherald.com/category/business/energy/feed/",
+        "https://calgaryherald.com/news-sitemap.xml",
     ],
     # ABC News Australia (abc.net.au) -- the Australian public broadcaster,
     # BUSINESS section feed (/news/feed/51120/rss.xml): items=25 span=12h
@@ -1090,6 +1102,12 @@ RSS_FEEDS: dict[str, list[str]] = {
     "www.businesslive.co.za": [
         "https://www.businesslive.co.za/arc/outboundfeeds/rss/?outputType=xml",
     ],
+    # Energy Connects (energyconnects.com) -- REPLACES the Pipeline Oil & Gas
+    # Magazine feed since 2026-12-29: www.pipelineoilandgasnews.com no longer
+    # resolves, and its items always linked here (last row 2026-10-28). Direct
+    # feed on the runner: items=30 span=204h fresh=21 pass=15 near=6
+    # fetch=0.10s, all on-beat. Item links are www -> apex energyconnects.com.
+    # History of the dead host, kept for its measurements:
     # Pipeline Oil & Gas Magazine (pipelineoilandgasnews.com) -- Gulf /
     # Middle East upstream-to-downstream trade monthly. Same shape as
     # BusinessLive above and a much richer feed: site:pipelineoilandgasnews.com
@@ -1104,8 +1122,8 @@ RSS_FEEDS: dict[str, list[str]] = {
     # site), apex energyconnects.com after normalize_url. Both energyconnects
     # spellings are registered in INTERNATIONAL_RSS_DOMAINS; the first 6 rows
     # landed source_lang=NULL (= NATIONAL) before that.
-    "www.pipelineoilandgasnews.com": [
-        "https://www.pipelineoilandgasnews.com/feed/",
+    "www.energyconnects.com": [
+        "https://www.energyconnects.com/rss/",
     ],
     # MIDDLE EAST EYE MOVED TO GNews on 2026-10-19: from 2026-10-09 the feed
     # tarpits the runner's plain `requests` client (ReadTimeout at 4s; HTTP 404
@@ -1537,9 +1555,12 @@ RSS_FEEDS: dict[str, list[str]] = {
     # LNG bunkering, IMO ammonia seminar). The bunker-price beat no other
     # registered source carries. Feed and article links are www -> apex
     # shipandbunker.com.
-    "www.shipandbunker.com": [
-        "https://www.shipandbunker.com/rss",
-    ],
+    # MOVED TO GNews on 2026-12-29: /rss and every other feed path answer HTTP
+    # 404 (last row 2026-10-26). See the ENGLISH_NO_RSS_DOMAINS "2026-12-29 RSS
+    # -> GNews moves" block.
+    # "www.shipandbunker.com": [
+    #     "https://www.shipandbunker.com/rss",
+    # ],
     # Seatrade Maritime News (seatrade-maritime.com) -- Informa's shipping daily.
     # items=50 span=176h fresh=42 pass=19 near=23 rescued=0 fetch=0.43s --
     # nineteen passes, essentially all the tanker / chokepoint beat (Iran's
@@ -1700,7 +1721,7 @@ RSS_FEEDS: dict[str, list[str]] = {
 # the ITEM LINK, which is frequently NOT the host the feed is served from. Three
 # Wave 5 outlets shipped misclassified for exactly this reason (2026-09-14,
 # found in production): www.businesslive.co.za links to businessday.co.za,
-# www.pipelineoilandgasnews.com links to energyconnects.com and en.trend.az
+# www.pipelineoilandgasnews.com (dead since 2026-10) linked to energyconnects.com and en.trend.az
 # links to www.trend.az. Before registering a feed, open one of its items and
 # look at the link host; tests/test_international_rss_source_lang.py pins one
 # real item URL per Wave 5 feed so the next such rename fails a test instead of
@@ -1743,7 +1764,7 @@ INTERNATIONAL_RSS_DOMAINS: frozenset[str] = frozenset({
     # listed here -- test_international_rss_source_lang asserts the two rosters
     # are disjoint.
     "ft.com", "www.ft.com",                                     # Financial Times
-    "theguardian.com", "www.theguardian.com",                   # The Guardian
+    # theguardian.com REMOVED 2026-12-29: GNews-routed now (GNews stamps 'en').
     "cbsnews.com", "www.cbsnews.com",                           # CBS News
     # --- Wave 5A (2026-09-14): Global wires & US mainstream --- END
     #
@@ -1777,8 +1798,7 @@ INTERNATIONAL_RSS_DOMAINS: frozenset[str] = frozenset({
     # runner; it is in ENGLISH_NO_RSS_DOMAINS now (GNews stamps 'en').
     "tehrantimes.com", "www.tehrantimes.com",                   # Tehran Times
     "dailysabah.com", "www.dailysabah.com",                     # Daily Sabah
-    "pipelineoilandgasnews.com", "www.pipelineoilandgasnews.com",  # Pipeline Oil & Gas Magazine
-    "energyconnects.com", "www.energyconnects.com",             # article host of www.pipelineoilandgasnews.com (30/30 item links, 2026-09-14)
+    "energyconnects.com", "www.energyconnects.com",             # Energy Connects (pipelineoilandgasnews.com, its old feed host, is dead)
     # --- North-East Asia (Wave 5C, 2026-09-14) ---
     "koreaherald.com", "www.koreaherald.com",                   # The Korea Herald
     # --- Wave 5C (2026-09-14): Africa, Middle East & North-East Asia mainstream --- END
@@ -1831,7 +1851,7 @@ INTERNATIONAL_RSS_DOMAINS: frozenset[str] = frozenset({
     "rbnenergy.com", "www.rbnenergy.com",                       # RBN Energy
     "fuelsandlubes.com", "www.fuelsandlubes.com",               # Fuels & Lubes (F+L Daily)
     "energymonitor.ai", "www.energymonitor.ai",                 # Energy Monitor (GlobalData)
-    "shipandbunker.com", "www.shipandbunker.com",               # Ship & Bunker
+    # shipandbunker.com REMOVED 2026-12-29: GNews-routed now (GNews stamps 'en').
     "seatrade-maritime.com", "www.seatrade-maritime.com",       # Seatrade Maritime News
     "kpler.com", "www.kpler.com",                               # Kpler (Insights blog feed)
     "eia.gov", "www.eia.gov",                                   # US EIA (Today in Energy)
@@ -3607,6 +3627,21 @@ ENGLISH_NO_RSS_DOMAINS: list[str] = [
     # (`sanction` / `ceasefire` on Gaza-diplomacy copy).
     "middleeasteye.net",
     # --- 2026-10-19 RSS -> GNews moves (feed died; outlet alive) --- END
+    # --- 2026-12-29 RSS -> GNews moves (feed died or blocked; outlet alive) --- BEGIN
+    # Measured on the runner with measure_source.yml (LIVE set of 128 keywords,
+    # 7d window). Items land title-only. The list goes 106 -> 108, still 4
+    # cohorts (27 queries per scan, budget 34).
+    # Ship & Bunker (shipandbunker.com/news) -- run 52512229168: items=100
+    # fresh=20 pass=20 near=0, all on-beat. PATH form: the bare domain (run
+    # 52511909832, pass=21) adds the perennial price pages ("Bunker prices for
+    # Luanda", "Guide to the Bunker Prices Section").
+    "shipandbunker.com/news",
+    # The Guardian (theguardian.com) -- run 52511909832: items=100 fresh=100
+    # pass=8 near=92, of which two are lifestyle copy on `gas` / `propane`. The
+    # path form theguardian.com/business gives only pass=3 (run 52512229168): it
+    # loses the world and environment desks (Houthi, methane rules).
+    "theguardian.com",
+    # --- 2026-12-29 RSS -> GNews moves (feed died or blocked; outlet alive) --- END
 ]
 
 # Sitemaps WordPress padrao (sem namespace news:news).
@@ -3777,16 +3812,13 @@ FEED_STALE_HOURS: dict[str, float] = {
     # US EIA Today in Energy: one note per weekday, most of them electricity /
     # renewables; newest item measured 4.3d old, and 15 items spanning 912h.
     "www.eia.gov": 7 * 24.0,
-    # Calgary Herald /business/energy section feed: 3.4d at measurement, a
-    # regional daily's single-section desk.
-    "calgaryherald.com": 7 * 24.0,
+    # (calgaryherald.com budget dropped 2026-12-29: it reads the site-wide news
+    # sitemap now, which moves every day.)
     # Energy Monitor (GlobalData): analysis desk, 3.3d at measurement.
     "www.energymonitor.ai": 5 * 24.0,
     # (www.worldpipelines.com / www.tanksterminals.com budgets dropped
     # 2026-10-19 with their feeds: the Palladian titles are GNews-routed now.)
-    # The Guardian business/oil TAG feed (not the business section): 20 items
-    # over 290h. A tag feed moves only when the desk files on that tag.
-    "www.theguardian.com": 4 * 24.0,
+    # (www.theguardian.com budget dropped 2026-12-29 with its feed: GNews-routed.)
 }
 
 
